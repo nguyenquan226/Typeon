@@ -7,6 +7,10 @@ name = "ime-core"
 version = "0.0.0"
 
 [[package]]
+name = "ime-engine"
+version = "0.0.0"
+
+[[package]]
 name = "ime-ffi"
 version = "0.0.0"
 
