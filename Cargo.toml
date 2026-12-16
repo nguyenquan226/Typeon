@@ -6,7 +6,7 @@ members = ["crates/core", "crates/ffi", "crates/platform-windows"]
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.100"
-# License is undecided; set `license` here before the first release.
+license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.lints.clippy]
