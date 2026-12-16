@@ -9,7 +9,8 @@ Open-source Vietnamese input method written in Rust, built for developers: it do
 
 | Path | Purpose |
 |---|---|
-| `crates/core` (`ime-core`) | Typing logic, OS-independent, no `unsafe` |
+| `crates/engine` (`ime-engine`) | Syllable model, Telex/VNI, tone placement, spell check; zero internal deps, no `unsafe` |
+| `crates/core` (`ime-core`) | Typing session, macros, app rules, charsets; OS-independent, no `unsafe` |
 | `crates/ffi` (`ime-ffi`) | C ABI for C/C++ adapters |
 | `crates/platform-windows` (`ime-platform-windows`) | Windows adapter |
 | `platform-linux/` | fcitx5 addon (phase 2, empty for now) |
