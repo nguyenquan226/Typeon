@@ -1,0 +1,10 @@
+[package]
+name = "ime-core"
+description = "OS-independent Vietnamese input method engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
