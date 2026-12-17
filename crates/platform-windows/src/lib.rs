@@ -7,6 +7,7 @@
 pub mod autostart;
 pub mod inject;
 pub mod keymap;
+pub mod resilience;
 pub mod single_instance;
 pub mod tray;
 

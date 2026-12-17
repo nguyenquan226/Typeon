@@ -1,9 +1,10 @@
 //! Low-level Win32 keyboard (`WH_KEYBOARD_LL`), mouse (`WH_MOUSE_LL`),
-//! and foreground-window (`EVENT_SYSTEM_FOREGROUND`) hook runtime.
+//! and foreground-window (`EVENT_SYSTEM_FOREGROUND`) hook runtime with safe reinstall support.
 
 use core::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use ime_core::{
     InputMode, KeyState, Modifiers, Session, SessionConfig, SessionEvent, SessionKey,
@@ -29,12 +30,19 @@ use windows::core::PWSTR;
 
 use crate::inject::send_edit;
 use crate::keymap::{is_self_injected, vk_to_session_key};
+use crate::resilience::{should_reinstall_on_idle_focus, should_reinstall_on_system_event};
 
 type ModeCallback = Box<dyn FnMut(InputMode) + Send>;
+type ReinstallCallback = Box<dyn FnMut() + Send>;
 
 struct HookRuntime {
     session: Session,
     on_mode_changed: Option<ModeCallback>,
+    on_reinstall_needed: Option<ReinstallCallback>,
+    kb_hook_raw: isize,
+    mouse_hook_raw: isize,
+    last_key_event: Instant,
+    last_reinstall: Instant,
 }
 
 static RUNTIME: Mutex<Option<HookRuntime>> = Mutex::new(None);
@@ -68,24 +76,34 @@ impl std::error::Error for HookError {}
 /// RAII guard that keeps `WH_KEYBOARD_LL`, `WH_MOUSE_LL`, and `EVENT_SYSTEM_FOREGROUND`
 /// active until dropped.
 pub struct ActiveHooks {
-    kb_hook: HHOOK,
-    mouse_hook: HHOOK,
     win_event_hook: HWINEVENTHOOK,
 }
 
 impl Drop for ActiveHooks {
     fn drop(&mut self) {
-        // SAFETY: All handles were returned by Win32 hook installation calls on this thread
-        // and have not yet been unhooked.
+        let (kb_raw, mouse_raw) = if let Ok(mut guard) = RUNTIME.lock() {
+            let handles = guard
+                .as_ref()
+                .map(|rt| (rt.kb_hook_raw, rt.mouse_hook_raw))
+                .unwrap_or((0, 0));
+            *guard = None;
+            handles
+        } else {
+            (0, 0)
+        };
+
+        // SAFETY: All non-zero handles were returned by Win32 hook installation calls on this
+        // thread and have not yet been unhooked.
         unsafe {
-            let _ = UnhookWindowsHookEx(self.kb_hook);
-            let _ = UnhookWindowsHookEx(self.mouse_hook);
+            if kb_raw != 0 {
+                let _ = UnhookWindowsHookEx(HHOOK(kb_raw as *mut core::ffi::c_void));
+            }
+            if mouse_raw != 0 {
+                let _ = UnhookWindowsHookEx(HHOOK(mouse_raw as *mut core::ffi::c_void));
+            }
             if !self.win_event_hook.is_invalid() {
                 let _ = UnhookWinEvent(self.win_event_hook);
             }
-        }
-        if let Ok(mut guard) = RUNTIME.lock() {
-            *guard = None;
         }
     }
 }
@@ -99,7 +117,9 @@ impl WindowsHook {
     pub fn install(
         config: SessionConfig,
         on_mode_changed: Option<ModeCallback>,
+        on_reinstall_needed: Option<ReinstallCallback>,
     ) -> Result<ActiveHooks, HookError> {
+        let now = Instant::now();
         {
             let mut guard = RUNTIME.lock().map_err(|_| HookError::AlreadyRunning)?;
             if guard.is_some() {
@@ -119,37 +139,26 @@ impl WindowsHook {
             *guard = Some(HookRuntime {
                 session,
                 on_mode_changed,
+                on_reinstall_needed,
+                kb_hook_raw: 0,
+                mouse_hook_raw: 0,
+                last_key_event: now,
+                last_reinstall: now,
             });
         }
 
-        // SAFETY: Passing `None` queries the current executable module handle.
-        let module = unsafe { GetModuleHandleW(None) }
-            .map_err(|e| HookError::ModuleHandle(e.to_string()))?;
-        let hinstance = HINSTANCE(module.0);
+        let (kb_hook, mouse_hook) = install_low_level_hooks().inspect_err(|_| {
+            if let Ok(mut guard) = RUNTIME.lock() {
+                *guard = None;
+            }
+        })?;
 
-        // SAFETY: `keyboard_proc` has the exact `HOOKPROC` ABI and catches all panics.
-        let kb_hook =
-            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(hinstance), 0) }
-                .map_err(|e| {
-                if let Ok(mut guard) = RUNTIME.lock() {
-                    *guard = None;
-                }
-                HookError::KeyboardHookInstall(e.to_string())
-            })?;
-
-        // SAFETY: `mouse_proc` has the exact `HOOKPROC` ABI and catches all panics.
-        let mouse_hook =
-            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(hinstance), 0) }
-                .map_err(|e| {
-                    // SAFETY: `kb_hook` was just installed above and must be cleaned up on error.
-                    unsafe {
-                        let _ = UnhookWindowsHookEx(kb_hook);
-                    }
-                    if let Ok(mut guard) = RUNTIME.lock() {
-                        *guard = None;
-                    }
-                    HookError::MouseHookInstall(e.to_string())
-                })?;
+        if let Ok(mut guard) = RUNTIME.lock()
+            && let Some(runtime) = guard.as_mut()
+        {
+            runtime.kb_hook_raw = kb_hook.0 as isize;
+            runtime.mouse_hook_raw = mouse_hook.0 as isize;
+        }
 
         // SAFETY: `win_event_proc` has the exact `WINEVENTPROC` ABI, runs out-of-context on this
         // thread's message loop, and catches all panics.
@@ -165,11 +174,7 @@ impl WindowsHook {
             )
         };
 
-        Ok(ActiveHooks {
-            kb_hook,
-            mouse_hook,
-            win_event_hook,
-        })
+        Ok(ActiveHooks { win_event_hook })
     }
 
     /// Installs hooks, runs the Win32 message loop on the current thread until `WM_QUIT`,
@@ -178,7 +183,7 @@ impl WindowsHook {
         config: SessionConfig,
         on_mode_changed: Option<ModeCallback>,
     ) -> Result<(), HookError> {
-        let _active = Self::install(config, on_mode_changed)?;
+        let _active = Self::install(config, on_mode_changed, None)?;
 
         let mut msg = MSG::default();
         // SAFETY: `msg` is a valid mutable `MSG` pointer; `GetMessageW` returns 0 on `WM_QUIT`
@@ -234,6 +239,79 @@ pub fn set_active_tone_style(style: ToneStyle) {
     {
         runtime.session.set_tone_style(style);
     }
+}
+
+/// Unhooks and reinstalls `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on the current UI thread while
+/// preserving all session settings and remembered per-app V/E modes.
+///
+/// When `respect_cooldown` is `true`, skips reinstalling if another reinstall occurred recently.
+pub fn reinstall_active_hooks(respect_cooldown: bool) -> Result<bool, HookError> {
+    let now = Instant::now();
+    let (old_kb, old_mouse) = {
+        let guard = RUNTIME.lock().map_err(|_| HookError::AlreadyRunning)?;
+        let Some(runtime) = guard.as_ref() else {
+            return Ok(false);
+        };
+        if respect_cooldown
+            && !should_reinstall_on_system_event(
+                now.saturating_duration_since(runtime.last_reinstall),
+            )
+        {
+            return Ok(false);
+        }
+        (runtime.kb_hook_raw, runtime.mouse_hook_raw)
+    };
+
+    // Install fresh hooks before unhooking old ones to minimize any gap.
+    let (new_kb, new_mouse) = install_low_level_hooks()?;
+
+    // SAFETY: Non-zero handles were previously installed on this thread and are now replaced.
+    unsafe {
+        if old_kb != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(old_kb as *mut core::ffi::c_void));
+        }
+        if old_mouse != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(old_mouse as *mut core::ffi::c_void));
+        }
+    }
+
+    if let Ok(mut guard) = RUNTIME.lock()
+        && let Some(runtime) = guard.as_mut()
+    {
+        runtime.kb_hook_raw = new_kb.0 as isize;
+        runtime.mouse_hook_raw = new_mouse.0 as isize;
+        runtime.last_reinstall = now;
+        runtime.last_key_event = now;
+        let _ = runtime.session.handle_event(SessionEvent::MouseClick);
+    }
+
+    Ok(true)
+}
+
+fn install_low_level_hooks() -> Result<(HHOOK, HHOOK), HookError> {
+    // SAFETY: Passing `None` queries the current executable module handle.
+    let module =
+        unsafe { GetModuleHandleW(None) }.map_err(|e| HookError::ModuleHandle(e.to_string()))?;
+    let hinstance = HINSTANCE(module.0);
+
+    // SAFETY: `keyboard_proc` has the exact `HOOKPROC` ABI and catches all panics.
+    let kb_hook =
+        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(hinstance), 0) }
+            .map_err(|e| HookError::KeyboardHookInstall(e.to_string()))?;
+
+    // SAFETY: `mouse_proc` has the exact `HOOKPROC` ABI and catches all panics.
+    let mouse_hook =
+        unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(hinstance), 0) }.map_err(
+            |e| {
+                // SAFETY: `kb_hook` was just installed above and must be cleaned up on error.
+                unsafe {
+                    let _ = UnhookWindowsHookEx(kb_hook);
+                }
+                HookError::MouseHookInstall(e.to_string())
+            },
+        )?;
+
+    Ok((kb_hook, mouse_hook))
 }
 
 /// Extracts the file name (e.g. `"notepad.exe"`) from a full Windows executable path.
@@ -357,6 +435,8 @@ fn handle_keyboard_event(w_param: WPARAM, l_param: LPARAM) -> bool {
         return false;
     };
 
+    runtime.last_key_event = Instant::now();
+
     let response = runtime.session.handle_event(SessionEvent::Key {
         key: session_key,
         state: key_state,
@@ -447,6 +527,15 @@ unsafe extern "system" fn win_event_proc(
                 && let Some(cb) = runtime.on_mode_changed.as_mut()
             {
                 cb(new_mode);
+            }
+
+            let now = Instant::now();
+            let idle = now.saturating_duration_since(runtime.last_key_event);
+            let since_reinstall = now.saturating_duration_since(runtime.last_reinstall);
+            if should_reinstall_on_idle_focus(idle, since_reinstall)
+                && let Some(cb) = runtime.on_reinstall_needed.as_mut()
+            {
+                cb();
             }
         }
     }));

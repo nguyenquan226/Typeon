@@ -81,6 +81,9 @@ mod win32 {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         Shell_NotifyIconW,
@@ -88,22 +91,25 @@ mod win32 {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
-        PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-        WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+        HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage,
+        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_POWERBROADCAST,
+        WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_UNLOCK,
     };
     use windows::core::{PCWSTR, w};
 
     use super::{BADGE_SIZE, build_badge_bgra};
     use crate::hook::{
-        HookError, WindowsHook, active_state, set_active_input_method, set_active_tone_style,
-        toggle_active_mode,
+        HookError, WindowsHook, active_state, reinstall_active_hooks, set_active_input_method,
+        set_active_tone_style, toggle_active_mode,
     };
     use crate::single_instance::{DEFAULT_MUTEX_NAME, SingleInstanceError, SingleInstanceGuard};
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     const WM_MODE_SYNC: u32 = WM_APP + 2;
+    const WM_REINSTALL_HOOKS: u32 = WM_APP + 3;
     const TRAY_UID: u32 = 1;
 
     const CMD_TOGGLE_MODE: usize = 1001;
@@ -112,6 +118,7 @@ mod win32 {
     const CMD_TONE_OLD: usize = 1004;
     const CMD_TONE_NEW: usize = 1005;
     const CMD_TOGGLE_AUTOSTART: usize = 1006;
+    const CMD_REINSTALL_HOOKS: usize = 1007;
     const CMD_EXIT: usize = 1099;
 
     /// Snapshot of user-changeable preferences controlled from the tray menu.
@@ -132,6 +139,7 @@ mod win32 {
         icon_v: isize,
         icon_e: isize,
         autostart: bool,
+        taskbar_created_msg: u32,
         on_prefs_changed: Option<PrefsCallback>,
     }
 
@@ -324,6 +332,7 @@ mod win32 {
                 CMD_TOGGLE_AUTOSTART,
                 w!("Start with Windows"),
             );
+            let _ = AppendMenuW(menu, MF_STRING, CMD_REINSTALL_HOOKS, w!("Reinstall hooks"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Exit Typeon"));
 
@@ -361,78 +370,129 @@ mod win32 {
         }
     }
 
+    fn re_add_tray_icon() {
+        let mode = active_state()
+            .map(|(m, _, _)| m)
+            .unwrap_or(InputMode::Vietnamese);
+        if let Ok(guard) = TRAY_STATE.lock()
+            && let Some(state) = guard.as_ref()
+        {
+            let hwnd = HWND(state.hwnd_raw as *mut core::ffi::c_void);
+            let icon_raw = match mode {
+                InputMode::Vietnamese => state.icon_v,
+                InputMode::English => state.icon_e,
+            };
+            let icon = HICON(icon_raw as *mut core::ffi::c_void);
+            update_tray_icon(hwnd, icon, mode, true);
+        }
+    }
+
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: HWND,
         msg: u32,
         w_param: WPARAM,
         l_param: LPARAM,
     ) -> LRESULT {
-        let handled = catch_unwind(AssertUnwindSafe(|| match msg {
-            WM_TRAY_ICON => {
-                let mouse_msg = u32::try_from(l_param.0 & 0xFFFF).unwrap_or(0);
-                match mouse_msg {
-                    WM_LBUTTONUP => {
-                        let _ = toggle_active_mode();
-                    }
-                    WM_RBUTTONUP => show_context_menu(hwnd),
-                    _ => {}
-                }
-                true
+        let handled = catch_unwind(AssertUnwindSafe(|| {
+            let taskbar_msg = TRAY_STATE
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.taskbar_created_msg))
+                .unwrap_or(0);
+            if taskbar_msg != 0 && msg == taskbar_msg {
+                re_add_tray_icon();
+                return true;
             }
-            WM_MODE_SYNC => {
-                let mode = if w_param.0 == 0 {
-                    InputMode::Vietnamese
-                } else {
-                    InputMode::English
-                };
-                sync_icon_from_mode(mode);
-                true
-            }
-            WM_COMMAND => {
-                let cmd = w_param.0 & 0xFFFF;
-                match cmd {
-                    CMD_TOGGLE_MODE => {
-                        let _ = toggle_active_mode();
-                    }
-                    CMD_METHOD_TELEX => {
-                        set_active_input_method(InputMethodKind::Telex);
-                        notify_prefs_changed();
-                    }
-                    CMD_METHOD_VNI => {
-                        set_active_input_method(InputMethodKind::Vni);
-                        notify_prefs_changed();
-                    }
-                    CMD_TONE_OLD => {
-                        set_active_tone_style(ToneStyle::Old);
-                        notify_prefs_changed();
-                    }
-                    CMD_TONE_NEW => {
-                        set_active_tone_style(ToneStyle::New);
-                        notify_prefs_changed();
-                    }
-                    CMD_TOGGLE_AUTOSTART => {
-                        if let Ok(mut guard) = TRAY_STATE.lock()
-                            && let Some(state) = guard.as_mut()
-                        {
-                            state.autostart = !state.autostart;
+
+            match msg {
+                WM_TRAY_ICON => {
+                    let mouse_msg = u32::try_from(l_param.0 & 0xFFFF).unwrap_or(0);
+                    match mouse_msg {
+                        WM_LBUTTONUP => {
+                            let _ = toggle_active_mode();
                         }
-                        notify_prefs_changed();
+                        WM_RBUTTONUP => show_context_menu(hwnd),
+                        _ => {}
                     }
-                    CMD_EXIT => {
-                        // SAFETY: Signals the UI thread message loop to exit cleanly.
-                        unsafe { PostQuitMessage(0) };
-                    }
-                    _ => {}
+                    true
                 }
-                true
+                WM_MODE_SYNC => {
+                    let mode = if w_param.0 == 0 {
+                        InputMode::Vietnamese
+                    } else {
+                        InputMode::English
+                    };
+                    sync_icon_from_mode(mode);
+                    true
+                }
+                WM_REINSTALL_HOOKS => {
+                    let _ = reinstall_active_hooks(true);
+                    true
+                }
+                WM_WTSSESSION_CHANGE => {
+                    if u32::try_from(w_param.0).ok() == Some(WTS_SESSION_UNLOCK) {
+                        let _ = reinstall_active_hooks(true);
+                    }
+                    true
+                }
+                WM_POWERBROADCAST => {
+                    if matches!(
+                        u32::try_from(w_param.0).ok(),
+                        Some(PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND)
+                    ) {
+                        let _ = reinstall_active_hooks(true);
+                    }
+                    true
+                }
+                WM_COMMAND => {
+                    let cmd = w_param.0 & 0xFFFF;
+                    match cmd {
+                        CMD_TOGGLE_MODE => {
+                            let _ = toggle_active_mode();
+                        }
+                        CMD_METHOD_TELEX => {
+                            set_active_input_method(InputMethodKind::Telex);
+                            notify_prefs_changed();
+                        }
+                        CMD_METHOD_VNI => {
+                            set_active_input_method(InputMethodKind::Vni);
+                            notify_prefs_changed();
+                        }
+                        CMD_TONE_OLD => {
+                            set_active_tone_style(ToneStyle::Old);
+                            notify_prefs_changed();
+                        }
+                        CMD_TONE_NEW => {
+                            set_active_tone_style(ToneStyle::New);
+                            notify_prefs_changed();
+                        }
+                        CMD_TOGGLE_AUTOSTART => {
+                            if let Ok(mut guard) = TRAY_STATE.lock()
+                                && let Some(state) = guard.as_mut()
+                            {
+                                state.autostart = !state.autostart;
+                            }
+                            notify_prefs_changed();
+                        }
+                        CMD_REINSTALL_HOOKS => {
+                            let _ = reinstall_active_hooks(false);
+                        }
+                        CMD_EXIT => {
+                            // SAFETY: Signals the UI thread message loop to exit cleanly.
+                            unsafe { PostQuitMessage(0) };
+                        }
+                        _ => {}
+                    }
+                    true
+                }
+                WM_DESTROY => {
+                    remove_tray_icon(hwnd);
+                    // SAFETY: Signals the UI thread message loop to exit cleanly.
+                    unsafe { PostQuitMessage(0) };
+                    true
+                }
+                _ => false,
             }
-            WM_DESTROY => {
-                remove_tray_icon(hwnd);
-                // SAFETY: Signals the UI thread message loop to exit cleanly.
-                unsafe { PostQuitMessage(0) };
-                true
-            }
-            _ => false,
         }))
         .unwrap_or(false);
 
@@ -448,13 +508,17 @@ mod win32 {
         hwnd: HWND,
         icon_v: HICON,
         icon_e: HICON,
+        wts_registered: bool,
     }
 
     impl Drop for TrayCleanup {
         fn drop(&mut self) {
             remove_tray_icon(self.hwnd);
-            // SAFETY: Window and icons were created by `run_tray_app` and are destroyed once here.
+            // SAFETY: Window, WTS notification, and icons were created by `run_tray_app`.
             unsafe {
+                if self.wts_registered {
+                    let _ = WTSUnRegisterSessionNotification(self.hwnd);
+                }
                 let _ = DestroyWindow(self.hwnd);
                 let _ = DestroyIcon(self.icon_v);
                 let _ = DestroyIcon(self.icon_e);
@@ -512,11 +576,18 @@ mod win32 {
         let icon_v = create_badge_icon(true)?;
         let icon_e = create_badge_icon(false)?;
 
+        // SAFETY: Registers for Windows session lock/unlock notifications on this window.
+        let wts_registered =
+            unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
+        // SAFETY: Queries the shell broadcast message ID sent when Explorer restarts the taskbar.
+        let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+
         let hwnd_raw = hwnd.0 as isize;
         let _cleanup = TrayCleanup {
             hwnd,
             icon_v,
             icon_e,
+            wts_registered,
         };
 
         if let Ok(mut guard) = TRAY_STATE.lock() {
@@ -525,6 +596,7 @@ mod win32 {
                 icon_v: icon_v.0 as isize,
                 icon_e: icon_e.0 as isize,
                 autostart: initial_autostart,
+                taskbar_created_msg,
                 on_prefs_changed,
             });
         }
@@ -549,8 +621,16 @@ mod win32 {
             }
         });
 
-        let _hooks =
-            WindowsHook::install(config, Some(on_mode_changed)).map_err(TrayAppError::Hook)?;
+        let on_reinstall_needed = Box::new(move || {
+            let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+            // SAFETY: `PostMessageW` dispatches hook reinstall onto the UI message loop.
+            unsafe {
+                let _ = PostMessageW(Some(target), WM_REINSTALL_HOOKS, WPARAM(0), LPARAM(0));
+            }
+        });
+
+        let _hooks = WindowsHook::install(config, Some(on_mode_changed), Some(on_reinstall_needed))
+            .map_err(TrayAppError::Hook)?;
 
         let mut msg = MSG::default();
         // SAFETY: Standard Win32 message loop; exits cleanly on `WM_QUIT` or error.
