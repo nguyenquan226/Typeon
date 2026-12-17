@@ -43,23 +43,25 @@ fn nucleus_has_base(nucleus: &str, target: VowelBase) -> bool {
     nucleus.chars().any(|c| vowel_base(c) == Some(target))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct LetterCell {
     base: char,
     is_upper: bool,
     diacritic: Diacritic,
     stroked: bool,
     from_standalone_w: bool,
+    raw_indices: Vec<usize>,
 }
 
 impl LetterCell {
-    fn from_char(ch: char) -> Self {
+    fn from_char(ch: char, raw_idx: usize) -> Self {
         Self {
             base: ch.to_ascii_lowercase(),
             is_upper: ch.is_uppercase(),
             diacritic: Diacritic::None,
             stroked: false,
             from_standalone_w: false,
+            raw_indices: vec![raw_idx],
         }
     }
 
@@ -90,6 +92,12 @@ struct TransformLocks {
     horn: bool,
     breve: bool,
     stroke: bool,
+}
+
+struct ParsedTelex {
+    cells: Vec<LetterCell>,
+    tone: Tone,
+    tone_raw_indices: Vec<usize>,
 }
 
 /// Returns the index where the vowel nucleus starts, folding `u` in `qu` and `i` in `gi`
@@ -158,50 +166,65 @@ fn build_syllable(cells: &[LetterCell], tone: Tone) -> Syllable {
     }
 }
 
-/// Recomputes the displayed Vietnamese syllable from raw Telex keystrokes.
-pub(crate) fn render_telex(raw: &str, tone_style: ToneStyle) -> String {
+fn parse_telex(raw: &str) -> ParsedTelex {
     let telex = Telex;
     let mut cells: Vec<LetterCell> = Vec::new();
     let mut tone = Tone::Level;
+    let mut tone_raw_indices: Vec<usize> = Vec::new();
     let mut locks = TransformLocks::default();
 
-    for key in raw.chars() {
+    for (raw_idx, key) in raw.chars().enumerate() {
         let current = build_syllable(&cells, tone);
         match telex.interpret(key, &current) {
-            Action::Letter(ch) => cells.push(LetterCell::from_char(ch)),
+            Action::Letter(ch) => cells.push(LetterCell::from_char(ch, raw_idx)),
             Action::SetTone(Tone::Level) => {
                 tone = Tone::Level;
+                tone_raw_indices.push(raw_idx);
             }
             Action::SetTone(new_tone) => {
                 if locks.tone {
-                    cells.push(LetterCell::from_char(key));
+                    cells.push(LetterCell::from_char(key, raw_idx));
                 } else if tone == new_tone {
                     tone = Tone::Level;
-                    cells.push(LetterCell::from_char(key));
+                    let mut cell = LetterCell::from_char(key, raw_idx);
+                    cell.raw_indices.append(&mut tone_raw_indices);
+                    cells.push(cell);
                     locks.tone = true;
                 } else {
                     tone = new_tone;
+                    tone_raw_indices.push(raw_idx);
                 }
             }
-            Action::Stroke => apply_stroke(&mut cells, key, &mut locks),
-            Action::Circumflex => apply_circumflex(&mut cells, key, &mut locks),
-            Action::Breve => apply_breve(&mut cells, key, &mut locks),
-            Action::Horn => apply_horn(&mut cells, key, &mut locks),
+            Action::Stroke => apply_stroke(&mut cells, key, raw_idx, &mut locks),
+            Action::Circumflex => apply_circumflex(&mut cells, key, raw_idx, &mut locks),
+            Action::Breve => apply_breve(&mut cells, key, raw_idx, &mut locks),
+            Action::Horn => apply_horn(&mut cells, key, raw_idx, &mut locks),
         }
     }
 
     apply_uo_horn_exception(&mut cells);
 
-    let tone_idx = if tone == Tone::Level {
+    ParsedTelex {
+        cells,
+        tone,
+        tone_raw_indices,
+    }
+}
+
+/// Recomputes the displayed Vietnamese syllable from raw Telex keystrokes.
+pub(crate) fn render_telex(raw: &str, tone_style: ToneStyle) -> String {
+    let parsed = parse_telex(raw);
+
+    let tone_idx = if parsed.tone == Tone::Level {
         None
     } else {
-        select_tone_index(&cells, tone_style)
+        select_tone_index(&parsed.cells, tone_style)
     };
 
-    let mut out = String::with_capacity(cells.len());
-    for (idx, cell) in cells.iter().enumerate() {
+    let mut out = String::with_capacity(parsed.cells.len());
+    for (idx, cell) in parsed.cells.iter().enumerate() {
         let cell_tone = if tone_idx == Some(idx) {
-            tone
+            parsed.tone
         } else {
             Tone::Level
         };
@@ -210,9 +233,35 @@ pub(crate) fn render_telex(raw: &str, tone_style: ToneStyle) -> String {
     out
 }
 
-fn apply_stroke(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLocks) {
+/// Removes the raw keystrokes belonging to the last displayed character.
+/// If no vowels remain afterwards, also removes any buffered tone keystrokes.
+pub(crate) fn backspace_telex(raw: &str) -> String {
+    let mut parsed = parse_telex(raw);
+    let Some(removed_cell) = parsed.cells.pop() else {
+        return String::new();
+    };
+
+    let mut drop_indices = removed_cell.raw_indices;
+    let has_remaining_vowel = parsed.cells.iter().any(|c| c.vowel().is_some());
+    if !has_remaining_vowel {
+        drop_indices.extend(parsed.tone_raw_indices);
+    }
+
+    raw.chars()
+        .enumerate()
+        .filter(|(idx, _)| !drop_indices.contains(idx))
+        .map(|(_, ch)| ch)
+        .collect()
+}
+
+fn apply_stroke(
+    cells: &mut Vec<LetterCell>,
+    key: char,
+    raw_idx: usize,
+    locks: &mut TransformLocks,
+) {
     if locks.stroke {
-        cells.push(LetterCell::from_char(key));
+        cells.push(LetterCell::from_char(key, raw_idx));
         return;
     }
 
@@ -229,20 +278,26 @@ fn apply_stroke(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLoc
                 cancelled = true;
             } else {
                 cell.stroked = true;
+                cell.raw_indices.push(raw_idx);
             }
             break;
         }
     }
 
     if cancelled {
-        cells.push(LetterCell::from_char(key));
+        cells.push(LetterCell::from_char(key, raw_idx));
         locks.stroke = true;
     }
 }
 
-fn apply_circumflex(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLocks) {
+fn apply_circumflex(
+    cells: &mut Vec<LetterCell>,
+    key: char,
+    raw_idx: usize,
+    locks: &mut TransformLocks,
+) {
     if locks.circumflex {
-        cells.push(LetterCell::from_char(key));
+        cells.push(LetterCell::from_char(key, raw_idx));
         return;
     }
 
@@ -255,20 +310,21 @@ fn apply_circumflex(cells: &mut Vec<LetterCell>, key: char, locks: &mut Transfor
                 cancelled = true;
             } else {
                 cell.diacritic = Diacritic::Circumflex;
+                cell.raw_indices.push(raw_idx);
             }
             break;
         }
     }
 
     if cancelled {
-        cells.push(LetterCell::from_char(key));
+        cells.push(LetterCell::from_char(key, raw_idx));
         locks.circumflex = true;
     }
 }
 
-fn apply_breve(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLocks) {
+fn apply_breve(cells: &mut Vec<LetterCell>, key: char, raw_idx: usize, locks: &mut TransformLocks) {
     if locks.breve {
-        cells.push(LetterCell::from_char(key));
+        cells.push(LetterCell::from_char(key, raw_idx));
         return;
     }
 
@@ -280,20 +336,21 @@ fn apply_breve(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLock
                 cancelled = true;
             } else {
                 cell.diacritic = Diacritic::Breve;
+                cell.raw_indices.push(raw_idx);
             }
             break;
         }
     }
 
     if cancelled {
-        cells.push(LetterCell::from_char(key));
+        cells.push(LetterCell::from_char(key, raw_idx));
         locks.breve = true;
     }
 }
 
-fn apply_horn(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLocks) {
+fn apply_horn(cells: &mut Vec<LetterCell>, key: char, raw_idx: usize, locks: &mut TransformLocks) {
     if locks.horn {
-        cells.push(LetterCell::from_char(key));
+        cells.push(LetterCell::from_char(key, raw_idx));
         return;
     }
 
@@ -324,7 +381,7 @@ fn apply_horn(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLocks
             if let Some(o_cell) = cells.get_mut(idx + 1) {
                 o_cell.diacritic = Diacritic::None;
             }
-            cells.push(LetterCell::from_char(key));
+            cells.push(LetterCell::from_char(key, raw_idx));
             locks.horn = true;
         } else {
             if let Some(u_cell) = cells.get_mut(idx) {
@@ -332,6 +389,7 @@ fn apply_horn(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLocks
             }
             if let Some(o_cell) = cells.get_mut(idx + 1) {
                 o_cell.diacritic = Diacritic::Horn;
+                o_cell.raw_indices.push(raw_idx);
             }
         }
         return;
@@ -362,16 +420,18 @@ fn apply_horn(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLocks
                     cell.is_upper = orig_upper;
                     cell.diacritic = Diacritic::None;
                     cell.from_standalone_w = false;
+                    cell.raw_indices.push(raw_idx);
                 }
             } else {
                 if let Some(cell) = cells.get_mut(idx) {
                     cell.diacritic = Diacritic::None;
                 }
-                cells.push(LetterCell::from_char(key));
+                cells.push(LetterCell::from_char(key, raw_idx));
             }
             locks.horn = true;
         } else if let Some(cell) = cells.get_mut(idx) {
             cell.diacritic = Diacritic::Horn;
+            cell.raw_indices.push(raw_idx);
         }
         return;
     }
@@ -383,6 +443,7 @@ fn apply_horn(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLocks
         diacritic: Diacritic::Horn,
         stroked: false,
         from_standalone_w: true,
+        raw_indices: vec![raw_idx],
     });
 }
 

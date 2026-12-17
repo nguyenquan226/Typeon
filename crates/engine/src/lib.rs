@@ -194,9 +194,20 @@ impl Engine {
                 }
             }
             KeyInput::Backspace => {
-                self.raw.pop();
+                if self.display.is_empty() {
+                    return EngineResult::PassThrough;
+                }
+                let old = self.display.clone();
+                self.raw = self.backspace_raw();
                 self.display = self.render_raw();
-                EngineResult::PassThrough
+
+                let mut old_minus_last = old.clone();
+                old_minus_last.pop();
+                if self.display == old_minus_last {
+                    EngineResult::PassThrough
+                } else {
+                    EngineResult::Replace(compute_edit(&old, &self.display))
+                }
             }
         }
     }
@@ -220,6 +231,17 @@ impl Engine {
         match self.config.input_method {
             InputMethodKind::Telex => telex::render_telex(&self.raw, self.config.tone_style),
             InputMethodKind::Vni => self.raw.clone(),
+        }
+    }
+
+    fn backspace_raw(&self) -> String {
+        match self.config.input_method {
+            InputMethodKind::Telex => telex::backspace_telex(&self.raw),
+            InputMethodKind::Vni => {
+                let mut next = self.raw.clone();
+                next.pop();
+                next
+            }
         }
     }
 }

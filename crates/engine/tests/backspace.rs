@@ -1,0 +1,173 @@
+//! Tests for M1.7: Backspace deletes one displayed character along with its raw keys,
+//! keeps the tone while vowels remain, repositions tone/diacritics when needed,
+//! and passes through when the buffer is empty.
+
+use ime_engine::{Edit, Engine, EngineConfig, EngineResult, KeyInput, ToneStyle};
+
+fn apply_key(engine: &mut Engine, screen: &mut String, key: KeyInput) -> EngineResult {
+    let result = engine.process(key);
+    match &result {
+        EngineResult::PassThrough => match key {
+            KeyInput::Char(ch) => screen.push(ch),
+            KeyInput::Backspace => {
+                screen.pop();
+            }
+        },
+        EngineResult::Replace(edit) => {
+            for _ in 0..edit.backspaces {
+                screen.pop();
+            }
+            screen.push_str(&edit.insert);
+        }
+    }
+    assert_eq!(
+        screen.as_str(),
+        engine.display(),
+        "screen diverged from engine.display() after {key:?}"
+    );
+    result
+}
+
+fn type_str(engine: &mut Engine, screen: &mut String, s: &str) {
+    for ch in s.chars() {
+        apply_key(engine, screen, KeyInput::Char(ch));
+    }
+}
+
+#[test]
+fn backspace_on_empty_buffer_passes_through() {
+    let mut engine = Engine::new(EngineConfig::default());
+    assert_eq!(
+        engine.process(KeyInput::Backspace),
+        EngineResult::PassThrough
+    );
+    assert_eq!(engine.display(), "");
+    assert_eq!(engine.raw_keys(), "");
+}
+
+#[test]
+fn backspace_on_tieng_deletes_displayed_chars_and_preserves_tone_until_no_vowels() {
+    let mut engine = Engine::new(EngineConfig::default());
+    let mut screen = String::new();
+
+    type_str(&mut engine, &mut screen, "tieengs");
+    assert_eq!(screen, "tiếng");
+
+    // Delete 'g' -> "tiến" (tone stays on 'ê', PassThrough).
+    let r1 = apply_key(&mut engine, &mut screen, KeyInput::Backspace);
+    assert_eq!(r1, EngineResult::PassThrough);
+    assert_eq!(screen, "tiến");
+
+    // Delete 'n' -> "tiế" (PassThrough).
+    let r2 = apply_key(&mut engine, &mut screen, KeyInput::Backspace);
+    assert_eq!(r2, EngineResult::PassThrough);
+    assert_eq!(screen, "tiế");
+
+    // Delete 'ế' (removes both raw 'e' keys) -> remaining 'i' inherits the acute tone -> "tí".
+    let r3 = apply_key(&mut engine, &mut screen, KeyInput::Backspace);
+    assert_eq!(
+        r3,
+        EngineResult::Replace(Edit {
+            backspaces: 2,
+            insert: "í".to_string(),
+        })
+    );
+    assert_eq!(screen, "tí");
+
+    // Delete 'í' -> no vowels remain, tone is cleared -> "t" (PassThrough).
+    let r4 = apply_key(&mut engine, &mut screen, KeyInput::Backspace);
+    assert_eq!(r4, EngineResult::PassThrough);
+    assert_eq!(screen, "t");
+
+    // Typing 'a' afterwards must NOT inherit the old acute tone.
+    apply_key(&mut engine, &mut screen, KeyInput::Char('a'));
+    assert_eq!(screen, "ta");
+}
+
+#[test]
+fn backspace_repositions_tone_in_old_style_and_passes_through_in_new_style() {
+    // Old style: "toán" -> Backspace -> "tóa" (tone shifts from 'a' to 'o', requires Replace).
+    let mut old_engine = Engine::new(EngineConfig {
+        tone_style: ToneStyle::Old,
+        ..EngineConfig::default()
+    });
+    let mut old_screen = String::new();
+    type_str(&mut old_engine, &mut old_screen, "toans");
+    assert_eq!(old_screen, "toán");
+
+    let res_old = apply_key(&mut old_engine, &mut old_screen, KeyInput::Backspace);
+    assert_eq!(
+        res_old,
+        EngineResult::Replace(Edit {
+            backspaces: 3,
+            insert: "óa".to_string(),
+        })
+    );
+    assert_eq!(old_screen, "tóa");
+
+    // New style: "toán" -> Backspace -> "toá" (tone stays on 'a', PassThrough).
+    let mut new_engine = Engine::new(EngineConfig {
+        tone_style: ToneStyle::New,
+        ..EngineConfig::default()
+    });
+    let mut new_screen = String::new();
+    type_str(&mut new_engine, &mut new_screen, "toans");
+    assert_eq!(new_screen, "toán");
+
+    let res_new = apply_key(&mut new_engine, &mut new_screen, KeyInput::Backspace);
+    assert_eq!(res_new, EngineResult::PassThrough);
+    assert_eq!(new_screen, "toá");
+}
+
+#[test]
+fn backspace_reverts_uo_horn_back_to_uo_exception_when_coda_removed() {
+    let mut engine = Engine::new(EngineConfig::default());
+    let mut screen = String::new();
+
+    type_str(&mut engine, &mut screen, "thuowng");
+    assert_eq!(screen, "thương");
+
+    // Delete 'g' -> "thươn" (still has coda 'n').
+    let r1 = apply_key(&mut engine, &mut screen, KeyInput::Backspace);
+    assert_eq!(r1, EngineResult::PassThrough);
+    assert_eq!(screen, "thươn");
+
+    // Delete 'n' -> no coda left on onset "th" -> reverts to "thuơ" (Replace).
+    let r2 = apply_key(&mut engine, &mut screen, KeyInput::Backspace);
+    assert_eq!(
+        r2,
+        EngineResult::Replace(Edit {
+            backspaces: 3,
+            insert: "uơ".to_string(),
+        })
+    );
+    assert_eq!(screen, "thuơ");
+}
+
+#[test]
+fn backspace_handles_stroked_d_and_cancelled_tone() {
+    let mut engine = Engine::new(EngineConfig::default());
+    let mut screen = String::new();
+
+    type_str(&mut engine, &mut screen, "dd");
+    assert_eq!(screen, "đ");
+
+    // Backspace deletes 'đ' completely (both 'd' raw keys), leaving empty buffer.
+    let r1 = apply_key(&mut engine, &mut screen, KeyInput::Backspace);
+    assert_eq!(r1, EngineResult::PassThrough);
+    assert_eq!(screen, "");
+    assert_eq!(engine.raw_keys(), "");
+
+    // Typing 'd' afterwards produces literal 'd', not 'đ'.
+    apply_key(&mut engine, &mut screen, KeyInput::Char('d'));
+    assert_eq!(screen, "d");
+
+    // Cancelled tone: "ass" -> "as", then Backspace deletes 's' -> "a" (not "á").
+    engine.reset();
+    screen.clear();
+    type_str(&mut engine, &mut screen, "ass");
+    assert_eq!(screen, "as");
+    let r2 = apply_key(&mut engine, &mut screen, KeyInput::Backspace);
+    assert_eq!(r2, EngineResult::PassThrough);
+    assert_eq!(screen, "a");
+}
