@@ -57,3 +57,13 @@ fn extract_exe_name_handles_windows_and_posix_paths() {
     assert_eq!(extract_exe_name("Code.exe"), "Code.exe");
     assert_eq!(extract_exe_name(""), "");
 }
+
+#[test]
+fn autostart_run_command_quotes_executable_path() {
+    use std::path::Path;
+
+    use ime_platform_windows::autostart::format_run_command;
+
+    let cmd = format_run_command(Path::new(r"C:\Program Files\Typeon\typeon.exe"));
+    assert_eq!(cmd, r#""C:\Program Files\Typeon\typeon.exe""#);
+}

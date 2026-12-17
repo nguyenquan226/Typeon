@@ -12,6 +12,7 @@ name = "typeon"
 path = "src/main.rs"
 
 [dependencies]
+ime-config.workspace = true
 ime-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]

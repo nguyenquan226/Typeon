@@ -4,6 +4,7 @@
 //! `unsafe` code is strictly isolated to Win32 FFI calls, with `// SAFETY:` comments
 //! and `catch_unwind` guards around all callbacks.
 
+pub mod autostart;
 pub mod inject;
 pub mod keymap;
 pub mod single_instance;
