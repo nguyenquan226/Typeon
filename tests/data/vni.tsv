@@ -1,0 +1,69 @@
+# input	expected	method
+# Diacritics (6: circumflex, 7: horn, 8: breve, 9: stroke)
+a6	â	vni
+e6	ê	vni
+o6	ô	vni
+o7	ơ	vni
+u7	ư	vni
+a8	ă	vni
+d9	đ	vni
+D9	Đ	vni
+# Standalone digits pass through untouched
+1234567890	1234567890	vni
+7	7	vni
+8	8	vni
+9	9	vni
+# Tones (1-5) and removal (0)
+a1	á	vni
+a2	à	vni
+a3	ả	vni
+a4	ã	vni
+a5	ạ	vni
+a12	à	vni
+a10	a	vni
+a0	a0	vni
+a101	á	vni
+# Required M1.8 vectors and combinations
+tie61ng	tiếng	vni
+Viet65	Việt	vni
+d9u7o7c5	được	vni
+d9uo7c5	được	vni
+ru7o7u5	rượu	vni
+ruo7u5	rượu	vni
+TIE61NG	TIẾNG	vni
+ngu7o7i2	người	vni
+tu7o7i	tươi	vni
+nu7o7c1	nước	vni
+ca8n	căn	vni
+cha8ng1	chắng	vni
+d9e65	đệ	vni
+to6i1	tối	vni
+ca6n2	cần	vni
+ho65	hộ	vni
+# Tone placement (qu/gi, old style default, uơ exception)
+qua1	quá	vni
+quy1	quý	vni
+gi2	gì	vni
+gia2	già	vni
+giu7a4	giữa	vni
+hoa2	hòa	vni
+khuyu3	khuỷu	vni
+thu7o73	thuở	vni
+thuo73	thuở	vni
+thu7o7ng	thương	vni
+hu7o7u	hươu	vni
+# Double-key cancellation and per-transform locking
+a66	a6	vni
+e66	e6	vni
+o66	o6	vni
+a88	a8	vni
+o77	o7	vni
+u77	u7	vni
+d99	d9	vni
+a11	a1	vni
+a22	a2	vni
+a33	a3	vni
+a44	a4	vni
+a55	a5	vni
+a666	a66	vni
+d99o61	d9ố	vni
