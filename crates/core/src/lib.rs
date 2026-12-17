@@ -94,6 +94,19 @@ pub struct WindowContext {
     pub is_password: bool,
 }
 
+/// Strategy used by a platform adapter to replace characters on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputStrategy {
+    /// Default: send Backspace N times then type the replacement string.
+    #[default]
+    Backspace,
+    /// Insert a neutral sentinel character first to dismiss inline autocomplete selection
+    /// (e.g. Chrome/Edge address bar, Excel), then send `backspaces + 1` Backspaces.
+    AutocompleteFix,
+    /// Select N characters leftward via `Shift+Left` then overwrite them directly.
+    ShiftLeft,
+}
+
 /// Per-application typing rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppRule {
@@ -103,6 +116,8 @@ pub struct AppRule {
     pub excluded: bool,
     /// Explicit mode override for this application when not excluded.
     pub mode: Option<InputMode>,
+    /// Optional per-application text output strategy override.
+    pub output_strategy: Option<OutputStrategy>,
 }
 
 /// Configuration for [`Session`].
@@ -246,6 +261,32 @@ impl Session {
         };
         self.engine.reset();
         edit
+    }
+
+    /// Loads previously persisted per-application V/E modes (keys normalized to lowercase).
+    pub fn load_remembered_modes(&mut self, modes: HashMap<String, InputMode>) {
+        self.remembered_modes.clear();
+        for (proc_name, mode) in modes {
+            let trimmed = proc_name.trim();
+            if !trimmed.is_empty() {
+                self.remembered_modes
+                    .insert(trimmed.to_ascii_lowercase(), mode);
+            }
+        }
+    }
+
+    /// Returns the map of remembered per-application V/E modes (lowercase process name -> mode).
+    #[must_use]
+    pub fn remembered_modes(&self) -> &HashMap<String, InputMode> {
+        &self.remembered_modes
+    }
+
+    /// Returns the active [`OutputStrategy`] for the currently focused application.
+    #[must_use]
+    pub fn effective_output_strategy(&self) -> OutputStrategy {
+        self.matching_rule()
+            .and_then(|r| r.output_strategy)
+            .unwrap_or(OutputStrategy::Backspace)
     }
 
     /// Returns the effective V/E mode for the current window context according to priority rules:

@@ -1,5 +1,8 @@
-//! Unicode text injection via Win32 `SendInput` (`KEYEVENTF_UNICODE`).
+//! Unicode text injection via Win32 `SendInput` (`KEYEVENTF_UNICODE`), supporting multiple
+//! replacement strategies (`Backspace`, `AutocompleteFix`, `ShiftLeft`) and clipboard paste
+//! with restoration for long or multiline macro expansions.
 
+use ime_core::OutputStrategy;
 use ime_engine::Edit;
 
 /// Platform-independent representation of a single synthetic keyboard event to emit via `SendInput`.
@@ -13,6 +16,22 @@ pub enum InjectEvent {
     EnterDown,
     /// Virtual Enter/Return key up.
     EnterUp,
+    /// Virtual Shift key down (used by `ShiftLeft` strategy).
+    ShiftDown,
+    /// Virtual Shift key up.
+    ShiftUp,
+    /// Virtual Left Arrow key down (used by `ShiftLeft` strategy).
+    LeftDown,
+    /// Virtual Left Arrow key up.
+    LeftUp,
+    /// Virtual Control key down (used for clipboard paste `Ctrl+V`).
+    CtrlDown,
+    /// Virtual Control key up.
+    CtrlUp,
+    /// Virtual `V` key down (used for clipboard paste `Ctrl+V`).
+    KeyVDown,
+    /// Virtual `V` key up.
+    KeyVUp,
     /// UTF-16 code unit key down (`KEYEVENTF_UNICODE`).
     UnicodeDown(u16),
     /// UTF-16 code unit key up (`KEYEVENTF_UNICODE | KEYEVENTF_KEYUP`).
@@ -20,18 +39,98 @@ pub enum InjectEvent {
 }
 
 /// Converts an [`Edit`] (plus an optional trailing character to re-emit after committing)
-/// into the flat sequence of [`InjectEvent`]s to send in a single `SendInput` batch.
+/// into [`InjectEvent`]s using the default [`OutputStrategy::Backspace`].
 #[must_use]
 pub fn build_edit_events(edit: &Edit, trailing_char: Option<char>) -> Vec<InjectEvent> {
-    let mut events = Vec::with_capacity(edit.backspaces * 2 + edit.insert.len() * 2 + 4);
+    build_edit_events_with_strategy(edit, trailing_char, OutputStrategy::Backspace)
+}
 
-    for _ in 0..edit.backspaces {
-        events.push(InjectEvent::BackspaceDown);
-        events.push(InjectEvent::BackspaceUp);
+/// Converts an [`Edit`] (plus an optional trailing character) into [`InjectEvent`]s
+/// using the selected [`OutputStrategy`].
+#[must_use]
+pub fn build_edit_events_with_strategy(
+    edit: &Edit,
+    trailing_char: Option<char>,
+    strategy: OutputStrategy,
+) -> Vec<InjectEvent> {
+    let mut events = Vec::with_capacity(edit.backspaces * 2 + edit.insert.len() * 2 + 8);
+    append_delete_prefix(
+        &mut events,
+        edit.backspaces,
+        !edit.insert.is_empty(),
+        strategy,
+    );
+    append_text_events(&mut events, &edit.insert);
+    if let Some(ch) = trailing_char {
+        append_char_events(&mut events, ch);
+    }
+    events
+}
+
+/// Builds the delete prefix plus `Ctrl+V` (and optional trailing character) for clipboard paste.
+#[must_use]
+pub fn build_clipboard_paste_events(
+    backspaces: usize,
+    trailing_char: Option<char>,
+    strategy: OutputStrategy,
+) -> Vec<InjectEvent> {
+    let mut events = Vec::with_capacity(backspaces * 2 + 10);
+    append_delete_prefix(&mut events, backspaces, true, strategy);
+    events.push(InjectEvent::CtrlDown);
+    events.push(InjectEvent::KeyVDown);
+    events.push(InjectEvent::KeyVUp);
+    events.push(InjectEvent::CtrlUp);
+    if let Some(ch) = trailing_char {
+        append_char_events(&mut events, ch);
+    }
+    events
+}
+
+fn append_delete_prefix(
+    events: &mut Vec<InjectEvent>,
+    backspaces: usize,
+    will_insert: bool,
+    strategy: OutputStrategy,
+) {
+    if backspaces == 0 {
+        return;
     }
 
-    let mut utf16_buf = [0u16; 2];
-    for ch in edit.insert.chars() {
+    match strategy {
+        OutputStrategy::Backspace => {
+            for _ in 0..backspaces {
+                events.push(InjectEvent::BackspaceDown);
+                events.push(InjectEvent::BackspaceUp);
+            }
+        }
+        OutputStrategy::AutocompleteFix => {
+            // Insert a neutral space sentinel first to clear any highlighted autocomplete tail
+            // (Chrome/Edge address bar, Excel), then delete the sentinel plus `backspaces` chars.
+            events.push(InjectEvent::UnicodeDown(u16::from(b' ')));
+            events.push(InjectEvent::UnicodeUp(u16::from(b' ')));
+            for _ in 0..=backspaces {
+                events.push(InjectEvent::BackspaceDown);
+                events.push(InjectEvent::BackspaceUp);
+            }
+        }
+        OutputStrategy::ShiftLeft => {
+            events.push(InjectEvent::ShiftDown);
+            for _ in 0..backspaces {
+                events.push(InjectEvent::LeftDown);
+                events.push(InjectEvent::LeftUp);
+            }
+            events.push(InjectEvent::ShiftUp);
+            // If nothing will overwrite the selection, press Backspace once to clear it.
+            if !will_insert {
+                events.push(InjectEvent::BackspaceDown);
+                events.push(InjectEvent::BackspaceUp);
+            }
+        }
+    }
+}
+
+fn append_text_events(events: &mut Vec<InjectEvent>, text: &str) {
+    for ch in text.chars() {
         if ch == '\n' {
             events.push(InjectEvent::EnterDown);
             events.push(InjectEvent::EnterUp);
@@ -40,33 +139,41 @@ pub fn build_edit_events(edit: &Edit, trailing_char: Option<char>) -> Vec<Inject
         if ch == '\r' {
             continue;
         }
-        for unit in ch.encode_utf16(&mut utf16_buf).iter().copied() {
-            events.push(InjectEvent::UnicodeDown(unit));
-            events.push(InjectEvent::UnicodeUp(unit));
-        }
+        append_char_events(events, ch);
     }
+}
 
-    if let Some(ch) = trailing_char {
-        for unit in ch.encode_utf16(&mut utf16_buf).iter().copied() {
-            events.push(InjectEvent::UnicodeDown(unit));
-            events.push(InjectEvent::UnicodeUp(unit));
-        }
+fn append_char_events(events: &mut Vec<InjectEvent>, ch: char) {
+    let mut utf16_buf = [0u16; 2];
+    for unit in ch.encode_utf16(&mut utf16_buf).iter().copied() {
+        events.push(InjectEvent::UnicodeDown(unit));
+        events.push(InjectEvent::UnicodeUp(unit));
     }
-
-    events
 }
 
 #[cfg(windows)]
 mod win32 {
     use core::mem::size_of;
+    use core::ptr::copy_nonoverlapping;
+    use std::time::Duration;
 
+    use ime_core::{OutputStrategy, prefers_clipboard_paste};
     use ime_engine::Edit;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    };
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_RETURN,
+        KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_LEFT, VK_RETURN,
+        VK_SHIFT, VK_V,
     };
 
-    use super::{InjectEvent, build_edit_events};
+    use super::{InjectEvent, build_clipboard_paste_events, build_edit_events_with_strategy};
     use crate::keymap::INJECTED_EXTRA_INFO;
 
     fn make_key_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -84,12 +191,7 @@ mod win32 {
         }
     }
 
-    /// Sends the given [`Edit`] (and optional trailing character) in a single Win32 `SendInput` call.
-    ///
-    /// Returns `Ok(())` when all events were queued, or `Err(sent)` if `SendInput` accepted fewer
-    /// events than requested.
-    pub fn send_edit(edit: &Edit, trailing_char: Option<char>) -> Result<(), u32> {
-        let events = build_edit_events(edit, trailing_char);
+    fn send_events(events: Vec<InjectEvent>) -> Result<(), u32> {
         if events.is_empty() {
             return Ok(());
         }
@@ -101,6 +203,14 @@ mod win32 {
                 InjectEvent::BackspaceUp => make_key_input(VK_BACK, 0, KEYEVENTF_KEYUP),
                 InjectEvent::EnterDown => make_key_input(VK_RETURN, 0, KEYBD_EVENT_FLAGS(0)),
                 InjectEvent::EnterUp => make_key_input(VK_RETURN, 0, KEYEVENTF_KEYUP),
+                InjectEvent::ShiftDown => make_key_input(VK_SHIFT, 0, KEYBD_EVENT_FLAGS(0)),
+                InjectEvent::ShiftUp => make_key_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
+                InjectEvent::LeftDown => make_key_input(VK_LEFT, 0, KEYBD_EVENT_FLAGS(0)),
+                InjectEvent::LeftUp => make_key_input(VK_LEFT, 0, KEYEVENTF_KEYUP),
+                InjectEvent::CtrlDown => make_key_input(VK_CONTROL, 0, KEYBD_EVENT_FLAGS(0)),
+                InjectEvent::CtrlUp => make_key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP),
+                InjectEvent::KeyVDown => make_key_input(VK_V, 0, KEYBD_EVENT_FLAGS(0)),
+                InjectEvent::KeyVUp => make_key_input(VK_V, 0, KEYEVENTF_KEYUP),
                 InjectEvent::UnicodeDown(unit) => {
                     make_key_input(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE)
                 }
@@ -123,7 +233,138 @@ mod win32 {
             Err(sent)
         }
     }
+
+    /// Sends the given [`Edit`] using the default [`OutputStrategy::Backspace`].
+    pub fn send_edit(edit: &Edit, trailing_char: Option<char>) -> Result<(), u32> {
+        send_edit_with_strategy(edit, trailing_char, OutputStrategy::Backspace)
+    }
+
+    /// Sends the given [`Edit`] using `strategy`, automatically switching to clipboard paste
+    /// (with restoration of prior text clipboard contents) for long or multiline macro expansions.
+    pub fn send_edit_with_strategy(
+        edit: &Edit,
+        trailing_char: Option<char>,
+        strategy: OutputStrategy,
+    ) -> Result<(), u32> {
+        if prefers_clipboard_paste(&edit.insert)
+            && paste_via_clipboard(edit, trailing_char, strategy).is_ok()
+        {
+            return Ok(());
+        }
+
+        let events = build_edit_events_with_strategy(edit, trailing_char, strategy);
+        send_events(events)
+    }
+
+    fn read_clipboard_utf16() -> Option<Vec<u16>> {
+        // SAFETY: Opens the clipboard without claiming ownership of any window.
+        if unsafe { OpenClipboard(None) }.is_err() {
+            return None;
+        }
+
+        let result = (|| {
+            // SAFETY: Clipboard is open on this thread; `CF_UNICODETEXT` yields an `HGLOBAL`.
+            let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT.0)) }.ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            // SAFETY: `hglobal` is a valid clipboard memory handle while the clipboard is open.
+            let byte_len = unsafe { GlobalSize(hglobal) };
+            if byte_len < 2 {
+                return None;
+            }
+            // SAFETY: Locking `hglobal` returns a pointer valid until `GlobalUnlock`.
+            let ptr = unsafe { GlobalLock(hglobal) };
+            if ptr.is_null() {
+                return None;
+            }
+            let u16_len = byte_len / 2;
+            let mut copy = vec![0u16; u16_len];
+            // SAFETY: `ptr` has at least `u16_len` `u16` elements; `copy` is non-overlapping.
+            unsafe {
+                copy_nonoverlapping(ptr.cast::<u16>(), copy.as_mut_ptr(), u16_len);
+                let _ = GlobalUnlock(hglobal);
+            }
+            Some(copy)
+        })();
+
+        // SAFETY: Always close the clipboard after opening it.
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        result
+    }
+
+    fn write_clipboard_utf16(units: &[u16]) -> Result<(), ()> {
+        let mut with_nul = Vec::with_capacity(units.len() + 1);
+        with_nul.extend_from_slice(units);
+        if with_nul.last().copied() != Some(0) {
+            with_nul.push(0);
+        }
+
+        let byte_len = with_nul.len().saturating_mul(size_of::<u16>());
+        // SAFETY: Allocates moveable global memory as required by `SetClipboardData`.
+        let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }.map_err(|_| ())?;
+        // SAFETY: `hglobal` was just allocated with `byte_len` bytes.
+        let ptr = unsafe { GlobalLock(hglobal) };
+        if ptr.is_null() {
+            // SAFETY: `hglobal` was not handed off to the clipboard and must be freed on error.
+            let _ = unsafe { GlobalFree(Some(hglobal)) };
+            return Err(());
+        }
+        // SAFETY: Non-overlapping copy into freshly allocated `hglobal`.
+        unsafe {
+            copy_nonoverlapping(with_nul.as_ptr(), ptr.cast::<u16>(), with_nul.len());
+            let _ = GlobalUnlock(hglobal);
+        }
+
+        // SAFETY: Opens clipboard without claiming ownership of any window.
+        if unsafe { OpenClipboard(None) }.is_err() {
+            // SAFETY: `hglobal` was not handed off to the clipboard and must be freed on error.
+            let _ = unsafe { GlobalFree(Some(hglobal)) };
+            return Err(());
+        }
+        // SAFETY: Clipboard is open on this thread; `SetClipboardData` takes ownership of `hglobal` on success.
+        let ok = unsafe {
+            let _ = EmptyClipboard();
+            SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(hglobal.0))).is_ok()
+        };
+        // SAFETY: Always close clipboard after opening.
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        if ok {
+            Ok(())
+        } else {
+            // SAFETY: `SetClipboardData` failed, so we still own `hglobal` and must free it.
+            let _ = unsafe { GlobalFree(Some(hglobal)) };
+            Err(())
+        }
+    }
+
+    fn paste_via_clipboard(
+        edit: &Edit,
+        trailing_char: Option<char>,
+        strategy: OutputStrategy,
+    ) -> Result<(), ()> {
+        let previous = read_clipboard_utf16();
+        let units: Vec<u16> = edit.insert.encode_utf16().collect();
+        write_clipboard_utf16(&units)?;
+
+        let events = build_clipboard_paste_events(edit.backspaces, trailing_char, strategy);
+        let send_res = send_events(events).map_err(|_| ());
+
+        // Restore previous clipboard text asynchronously after the target app processes Ctrl+V.
+        if let Some(prev_units) = previous {
+            let _ = std::thread::Builder::new()
+                .name("typeon-clip-restore".to_string())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(80));
+                    let _ = write_clipboard_utf16(&prev_units);
+                });
+        }
+
+        send_res
+    }
 }
 
 #[cfg(windows)]
-pub use win32::send_edit;
+pub use win32::{send_edit, send_edit_with_strategy};

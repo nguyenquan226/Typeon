@@ -1,7 +1,9 @@
 //! Low-level Win32 keyboard (`WH_KEYBOARD_LL`), mouse (`WH_MOUSE_LL`),
-//! and foreground-window (`EVENT_SYSTEM_FOREGROUND`) hook runtime with safe reinstall support.
+//! foreground-window (`EVENT_SYSTEM_FOREGROUND`), and focus (`EVENT_OBJECT_FOCUS`)
+//! hook runtime with off-thread password probing and safe reinstall support.
 
 use core::fmt;
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -21,15 +23,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, EVENT_OBJECT_FOCUS, EVENT_SYSTEM_FOREGROUND,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use windows::core::PWSTR;
 
-use crate::inject::send_edit;
+use crate::inject::send_edit_with_strategy;
 use crate::keymap::{is_self_injected, vk_to_session_key};
+use crate::password::PasswordProbeWorker;
 use crate::resilience::{should_reinstall_on_idle_focus, should_reinstall_on_system_event};
 
 type ModeCallback = Box<dyn FnMut(InputMode) + Send>;
@@ -39,6 +43,7 @@ struct HookRuntime {
     session: Session,
     on_mode_changed: Option<ModeCallback>,
     on_reinstall_needed: Option<ReinstallCallback>,
+    pw_worker: PasswordProbeWorker,
     kb_hook_raw: isize,
     mouse_hook_raw: isize,
     last_key_event: Instant,
@@ -73,10 +78,11 @@ impl fmt::Display for HookError {
 
 impl std::error::Error for HookError {}
 
-/// RAII guard that keeps `WH_KEYBOARD_LL`, `WH_MOUSE_LL`, and `EVENT_SYSTEM_FOREGROUND`
-/// active until dropped.
+/// RAII guard that keeps `WH_KEYBOARD_LL`, `WH_MOUSE_LL`, `EVENT_SYSTEM_FOREGROUND`,
+/// and `EVENT_OBJECT_FOCUS` active until dropped.
 pub struct ActiveHooks {
-    win_event_hook: HWINEVENTHOOK,
+    fg_event_hook: HWINEVENTHOOK,
+    focus_event_hook: HWINEVENTHOOK,
 }
 
 impl Drop for ActiveHooks {
@@ -101,8 +107,11 @@ impl Drop for ActiveHooks {
             if mouse_raw != 0 {
                 let _ = UnhookWindowsHookEx(HHOOK(mouse_raw as *mut core::ffi::c_void));
             }
-            if !self.win_event_hook.is_invalid() {
-                let _ = UnhookWinEvent(self.win_event_hook);
+            if !self.fg_event_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.fg_event_hook);
+            }
+            if !self.focus_event_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.focus_event_hook);
             }
         }
     }
@@ -116,6 +125,7 @@ impl WindowsHook {
     /// Useful when the caller (e.g. system tray) drives its own Win32 message loop on this thread.
     pub fn install(
         config: SessionConfig,
+        remembered_modes: HashMap<String, InputMode>,
         on_mode_changed: Option<ModeCallback>,
         on_reinstall_needed: Option<ReinstallCallback>,
     ) -> Result<ActiveHooks, HookError> {
@@ -126,20 +136,41 @@ impl WindowsHook {
                 return Err(HookError::AlreadyRunning);
             }
             let mut session = Session::new(config);
+            session.load_remembered_modes(remembered_modes);
+            let pw_worker = PasswordProbeWorker::spawn(|process_name, is_password| {
+                if let Ok(mut rt_guard) = RUNTIME.lock()
+                    && let Some(rt) = rt_guard.as_mut()
+                {
+                    let response =
+                        rt.session
+                            .handle_event(SessionEvent::FocusChanged(WindowContext {
+                                process_name,
+                                is_password,
+                            }));
+                    if let Some(new_mode) = response.mode_changed
+                        && let Some(cb) = rt.on_mode_changed.as_mut()
+                    {
+                        cb(new_mode);
+                    }
+                }
+            });
+
             // Seed initial foreground window context if available.
             // SAFETY: `GetForegroundWindow` is safe to call from any UI thread.
             let fg = unsafe { GetForegroundWindow() };
             if !fg.is_invalid() {
                 let process_name = process_name_for_hwnd(fg);
                 let _ = session.handle_event(SessionEvent::FocusChanged(WindowContext {
-                    process_name,
+                    process_name: process_name.clone(),
                     is_password: false,
                 }));
+                pw_worker.submit(fg, process_name);
             }
             *guard = Some(HookRuntime {
                 session,
                 on_mode_changed,
                 on_reinstall_needed,
+                pw_worker,
                 kb_hook_raw: 0,
                 mouse_hook_raw: 0,
                 last_key_event: now,
@@ -162,7 +193,7 @@ impl WindowsHook {
 
         // SAFETY: `win_event_proc` has the exact `WINEVENTPROC` ABI, runs out-of-context on this
         // thread's message loop, and catches all panics.
-        let win_event_hook = unsafe {
+        let fg_event_hook = unsafe {
             SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
                 EVENT_SYSTEM_FOREGROUND,
@@ -173,8 +204,22 @@ impl WindowsHook {
                 WINEVENT_OUTOFCONTEXT,
             )
         };
+        let focus_event_hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_FOCUS,
+                EVENT_OBJECT_FOCUS,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
 
-        Ok(ActiveHooks { win_event_hook })
+        Ok(ActiveHooks {
+            fg_event_hook,
+            focus_event_hook,
+        })
     }
 
     /// Installs hooks, runs the Win32 message loop on the current thread until `WM_QUIT`,
@@ -183,7 +228,7 @@ impl WindowsHook {
         config: SessionConfig,
         on_mode_changed: Option<ModeCallback>,
     ) -> Result<(), HookError> {
-        let _active = Self::install(config, on_mode_changed, None)?;
+        let _active = Self::install(config, HashMap::new(), on_mode_changed, None)?;
 
         let mut msg = MSG::default();
         // SAFETY: `msg` is a valid mutable `MSG` pointer; `GetMessageW` returns 0 on `WM_QUIT`
@@ -222,6 +267,16 @@ pub fn toggle_active_mode() -> Option<InputMode> {
         cb(next);
     }
     Some(next)
+}
+
+/// Returns a snapshot of remembered per-application V/E modes from the active session.
+#[must_use]
+pub fn snapshot_remembered_modes() -> HashMap<String, InputMode> {
+    RUNTIME
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|rt| rt.session.remembered_modes().clone()))
+        .unwrap_or_default()
 }
 
 /// Switches the input method (Telex / VNI) on the active hook session.
@@ -459,19 +514,21 @@ fn handle_keyboard_event(w_param: WPARAM, l_param: LPARAM) -> bool {
         cb(new_mode);
     }
 
+    let strategy = runtime.session.effective_output_strategy();
+
     match response.output {
         SessionOutput::PassThrough => false,
         SessionOutput::Consume => true,
-        SessionOutput::Replace(edit) => send_edit(&edit, None).is_ok(),
+        SessionOutput::Replace(edit) => send_edit_with_strategy(&edit, None, strategy).is_ok(),
         SessionOutput::CommitAndPass { edit } => {
             let trailing = match session_key {
                 SessionKey::Char(ch) => Some(ch),
                 _ => None,
             };
             if trailing.is_some() {
-                send_edit(&edit, trailing).is_ok()
+                send_edit_with_strategy(&edit, trailing, strategy).is_ok()
             } else {
-                let _ = send_edit(&edit, None);
+                let _ = send_edit_with_strategy(&edit, None, strategy);
                 false
             }
         }
@@ -519,34 +576,39 @@ unsafe extern "system" fn win_event_proc(
     _event_time: u32,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if event != EVENT_SYSTEM_FOREGROUND || hwnd.is_invalid() {
+        if !matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_FOCUS) || hwnd.is_invalid() {
             return;
         }
         let process_name = process_name_for_hwnd(hwnd);
         if let Ok(mut guard) = RUNTIME.try_lock()
             && let Some(runtime) = guard.as_mut()
         {
-            let response =
-                runtime
-                    .session
-                    .handle_event(SessionEvent::FocusChanged(WindowContext {
-                        process_name,
-                        is_password: false,
-                    }));
-            if let Some(new_mode) = response.mode_changed
-                && let Some(cb) = runtime.on_mode_changed.as_mut()
-            {
-                cb(new_mode);
+            if event == EVENT_SYSTEM_FOREGROUND {
+                let response =
+                    runtime
+                        .session
+                        .handle_event(SessionEvent::FocusChanged(WindowContext {
+                            process_name: process_name.clone(),
+                            is_password: false,
+                        }));
+                if let Some(new_mode) = response.mode_changed
+                    && let Some(cb) = runtime.on_mode_changed.as_mut()
+                {
+                    cb(new_mode);
+                }
+
+                let now = Instant::now();
+                let idle = now.saturating_duration_since(runtime.last_key_event);
+                let since_reinstall = now.saturating_duration_since(runtime.last_reinstall);
+                if should_reinstall_on_idle_focus(idle, since_reinstall)
+                    && let Some(cb) = runtime.on_reinstall_needed.as_mut()
+                {
+                    cb();
+                }
             }
 
-            let now = Instant::now();
-            let idle = now.saturating_duration_since(runtime.last_key_event);
-            let since_reinstall = now.saturating_duration_since(runtime.last_reinstall);
-            if should_reinstall_on_idle_focus(idle, since_reinstall)
-                && let Some(cb) = runtime.on_reinstall_needed.as_mut()
-            {
-                cb();
-            }
+            // Probe password field asynchronously on the worker thread without blocking this callback.
+            runtime.pw_worker.submit(hwnd, process_name);
         }
     }));
 }

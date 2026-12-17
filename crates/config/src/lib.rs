@@ -4,12 +4,12 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use ime_core::{AppRule, InputMode, MacroTable, SessionConfig, ToggleHotkey};
+use ime_core::{AppRule, InputMode, MacroTable, OutputStrategy, SessionConfig, ToggleHotkey};
 use ime_engine::{EngineConfig, InputMethodKind, ToneStyle};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,9 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 
 /// Macro table file name stored alongside `config.toml`.
 pub const MACROS_FILE_NAME: &str = "macros.toml";
+
+/// Remembered per-app V/E state file name stored alongside `config.toml`.
+pub const STATE_FILE_NAME: &str = "state.toml";
 
 /// Spell-check exception word list file name stored alongside `config.toml`.
 pub const EXCEPTIONS_FILE_NAME: &str = "exceptions.txt";
@@ -173,6 +176,39 @@ impl Default for GeneralConfig {
     }
 }
 
+/// Serializable per-app output strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigOutputStrategy {
+    /// Default Backspace + Unicode replacement.
+    #[default]
+    Backspace,
+    /// Sentinel character + extra Backspace for autocomplete inputs (Chrome, Edge, Excel).
+    AutocompleteFix,
+    /// `Shift+Left` selection + overwrite.
+    ShiftLeft,
+}
+
+impl From<ConfigOutputStrategy> for OutputStrategy {
+    fn from(value: ConfigOutputStrategy) -> Self {
+        match value {
+            ConfigOutputStrategy::Backspace => Self::Backspace,
+            ConfigOutputStrategy::AutocompleteFix => Self::AutocompleteFix,
+            ConfigOutputStrategy::ShiftLeft => Self::ShiftLeft,
+        }
+    }
+}
+
+impl From<OutputStrategy> for ConfigOutputStrategy {
+    fn from(value: OutputStrategy) -> Self {
+        match value {
+            OutputStrategy::Backspace => Self::Backspace,
+            OutputStrategy::AutocompleteFix => Self::AutocompleteFix,
+            OutputStrategy::ShiftLeft => Self::ShiftLeft,
+        }
+    }
+}
+
 /// `[[apps]]` entry in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppRuleConfig {
@@ -184,6 +220,9 @@ pub struct AppRuleConfig {
     /// Optional explicit V/E mode for this app.
     #[serde(default)]
     pub mode: Option<ConfigInputMode>,
+    /// Optional per-application text output strategy (`backspace`, `autocomplete_fix`, `shift_left`).
+    #[serde(default)]
+    pub output_strategy: Option<ConfigOutputStrategy>,
 }
 
 /// `[typing]` section of `config.toml`.
@@ -269,6 +308,7 @@ impl AppConfig {
                     process_name: r.process.clone(),
                     excluded: r.excluded,
                     mode: r.mode.map(Into::into),
+                    output_strategy: r.output_strategy.map(Into::into),
                 })
                 .collect(),
             macro_enabled: self.typing.macro_enabled,
@@ -515,6 +555,61 @@ pub fn save_exceptions(path: &Path, words: &[String]) -> Result<(), ConfigError>
     {
         let mut file = File::create(&tmp_path).map_err(ConfigError::Io)?;
         file.write_all(content.as_bytes())
+            .map_err(ConfigError::Io)?;
+        file.sync_all().map_err(ConfigError::Io)?;
+    }
+
+    fs::rename(&tmp_path, path).map_err(ConfigError::Io)?;
+    Ok(())
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StateFile {
+    #[serde(default)]
+    remembered_modes: BTreeMap<String, ConfigInputMode>,
+}
+
+/// Loads remembered per-app V/E modes from `state.toml`. Missing or invalid files return empty.
+#[must_use]
+pub fn load_state(path: &Path) -> HashMap<String, InputMode> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = toml::from_str::<StateFile>(&raw) else {
+        return HashMap::new();
+    };
+    parsed
+        .remembered_modes
+        .into_iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.into()))
+        .collect()
+}
+
+/// Atomically writes remembered per-app V/E modes to `state.toml` at `path`.
+pub fn save_state(path: &Path, modes: &HashMap<String, InputMode>) -> Result<(), ConfigError> {
+    let mut map = BTreeMap::new();
+    for (k, &v) in modes {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            map.insert(trimmed.to_ascii_lowercase(), v.into());
+        }
+    }
+    let doc = StateFile {
+        remembered_modes: map,
+    };
+    let serialized =
+        toml::to_string_pretty(&doc).map_err(|e| ConfigError::Serialize(e.to_string()))?;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(ConfigError::Io)?;
+    }
+
+    let tmp_path = temp_path_for(path);
+    {
+        let mut file = File::create(&tmp_path).map_err(ConfigError::Io)?;
+        file.write_all(serialized.as_bytes())
             .map_err(ConfigError::Io)?;
         file.sync_all().map_err(ConfigError::Io)?;
     }
