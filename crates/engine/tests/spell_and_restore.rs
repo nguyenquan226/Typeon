@@ -1,0 +1,175 @@
+//! Tests for 1.0.1 (3-state Vietnamese spell checker) and 1.0.2 (raw keystroke restoration).
+
+use ime_engine::{Engine, EngineConfig, EngineResult, InputMethodKind, KeyInput, SpellStatus};
+
+const RESTORE_TSV: &str = include_str!("../../../tests/data/telex_restore.tsv");
+
+fn type_and_commit(engine: &mut Engine, input: &str) -> String {
+    let mut screen = String::new();
+    for ch in input.chars() {
+        match engine.process(KeyInput::Char(ch)) {
+            EngineResult::PassThrough => screen.push(ch),
+            EngineResult::Replace(edit) => {
+                for _ in 0..edit.backspaces {
+                    screen.pop();
+                }
+                screen.push_str(&edit.insert);
+            }
+        }
+        assert_eq!(
+            screen.as_str(),
+            engine.display(),
+            "screen diverged from engine.display() while typing {input:?}"
+        );
+    }
+    if let Some(edit) = engine.commit() {
+        for _ in 0..edit.backspaces {
+            screen.pop();
+        }
+        screen.push_str(&edit.insert);
+    }
+    screen
+}
+
+fn type_only(engine: &mut Engine, input: &str) -> String {
+    let mut screen = String::new();
+    for ch in input.chars() {
+        match engine.process(KeyInput::Char(ch)) {
+            EngineResult::PassThrough => screen.push(ch),
+            EngineResult::Replace(edit) => {
+                for _ in 0..edit.backspaces {
+                    screen.pop();
+                }
+                screen.push_str(&edit.insert);
+            }
+        }
+        assert_eq!(screen.as_str(), engine.display());
+    }
+    screen
+}
+
+#[test]
+fn restore_vectors_english_and_valid_vietnamese() {
+    let mut tested = 0usize;
+    for (idx, line) in RESTORE_TSV.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        let [input, expected, method] = cols.as_slice() else {
+            assert_eq!(
+                cols.len(),
+                3,
+                "invalid TSV format at line {}: {:?}",
+                idx + 1,
+                line
+            );
+            continue;
+        };
+        let (input, expected, method) = (*input, *expected, *method);
+        assert_eq!(method, "telex");
+
+        let mut engine = Engine::new(EngineConfig {
+            input_method: InputMethodKind::Telex,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        let screen = type_and_commit(&mut engine, input);
+        assert_eq!(
+            screen,
+            expected,
+            "mismatch after commit for input {:?} (line {})",
+            input,
+            idx + 1
+        );
+        tested += 1;
+    }
+    assert!(tested >= 40, "expected at least 40 vectors, got {tested}");
+}
+
+#[test]
+fn spell_status_classifies_valid_incomplete_and_invalid() {
+    let check = |raw: &str| {
+        let mut engine = Engine::new(EngineConfig::default());
+        for ch in raw.chars() {
+            engine.process(KeyInput::Char(ch));
+        }
+        engine.spell_status()
+    };
+
+    // Valid Vietnamese syllables
+    for word in [
+        "tieengs", "Vieetj", "dduowcj", "xooong", "sooocs", "thuowr", "hoaf", "khuyur", "quas",
+        "gif", "giaf", "kyx", "ghees", "ngheef", "cas", "gaf", "ngaf",
+    ] {
+        assert_eq!(
+            check(word),
+            SpellStatus::Valid,
+            "expected {word:?} to be Valid"
+        );
+    }
+
+    // Incomplete syllables (awaiting tone, vowel, or coda)
+    for word in ["vieet", "dd", "dduow", "dduowc", "dat", "data", "qu"] {
+        assert_eq!(
+            check(word),
+            SpellStatus::Incomplete,
+            "expected {word:?} to be Incomplete"
+        );
+    }
+
+    // Invalid syllables (spelling rule violations or foreign clusters)
+    for word in [
+        "text", "ka", "gha", "ngha", "ce", "ge", "nge", "struct", "window", "feature",
+    ] {
+        assert_eq!(
+            check(word),
+            SpellStatus::Invalid,
+            "expected {word:?} to be Invalid"
+        );
+    }
+}
+
+#[test]
+fn incomplete_data_stays_composed_while_typing_and_restores_on_commit() {
+    let mut engine = Engine::new(EngineConfig::default());
+    let mid = type_only(&mut engine, "data");
+    assert_eq!(mid, "dât");
+    assert_eq!(engine.spell_status(), SpellStatus::Incomplete);
+
+    let edit = engine.commit();
+    assert!(
+        edit.is_some(),
+        "committing incomplete 'dât' must return an Edit restoring 'data'"
+    );
+    let mut screen = mid;
+    if let Some(e) = edit {
+        for _ in 0..e.backspaces {
+            screen.pop();
+        }
+        screen.push_str(&e.insert);
+    }
+    assert_eq!(screen, "data");
+}
+
+#[test]
+fn invalid_text_restores_immediately_before_commit() {
+    let mut engine = Engine::new(EngineConfig::default());
+    let mid = type_only(&mut engine, "text");
+    assert_eq!(mid, "text");
+    assert_eq!(engine.spell_status(), SpellStatus::Invalid);
+    assert_eq!(engine.commit(), None);
+}
+
+#[test]
+fn disabling_spell_check_keeps_incomplete_syllables_without_restore() {
+    let mut engine = Engine::new(EngineConfig {
+        spell_check: false,
+        restore_invalid: false,
+        ..EngineConfig::default()
+    });
+    let screen = type_and_commit(&mut engine, "vieet");
+    assert_eq!(screen, "viêt");
+}
