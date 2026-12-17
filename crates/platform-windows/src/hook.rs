@@ -31,8 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PWSTR;
 
-use crate::inject::send_edit_with_strategy;
-use crate::keymap::{is_self_injected, vk_to_session_key};
+use crate::inject::{send_bypass_restore, send_edit_with_strategy};
+use crate::keymap::{VK_OEM_3, is_self_injected, is_word_bypass_hotkey, vk_to_session_key};
 use crate::password::PasswordProbeWorker;
 use crate::resilience::{should_reinstall_on_idle_focus, should_reinstall_on_system_event};
 
@@ -48,6 +48,7 @@ struct HookRuntime {
     mouse_hook_raw: isize,
     last_key_event: Instant,
     last_reinstall: Instant,
+    swallow_bypass_keyup: bool,
 }
 
 static RUNTIME: Mutex<Option<HookRuntime>> = Mutex::new(None);
@@ -175,6 +176,7 @@ impl WindowsHook {
                 mouse_hook_raw: 0,
                 last_key_event: now,
                 last_reinstall: now,
+                swallow_bypass_keyup: false,
             });
         }
 
@@ -501,6 +503,21 @@ fn handle_keyboard_event(w_param: WPARAM, l_param: LPARAM) -> bool {
     };
 
     runtime.last_key_event = Instant::now();
+
+    if info.vkCode == VK_OEM_3 && key_state == KeyState::Up && runtime.swallow_bypass_keyup {
+        runtime.swallow_bypass_keyup = false;
+        return true;
+    }
+
+    if is_word_bypass_hotkey(info.vkCode, key_state, modifiers)
+        && runtime.session.effective_mode() == InputMode::Vietnamese
+    {
+        runtime.swallow_bypass_keyup = true;
+        let edit = runtime.session.bypass_current_word();
+        let strategy = runtime.session.effective_output_strategy();
+        let _ = send_bypass_restore(edit.as_ref(), strategy);
+        return true;
+    }
 
     let response = runtime.session.handle_event(SessionEvent::Key {
         key: session_key,

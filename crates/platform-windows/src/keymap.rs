@@ -1,6 +1,20 @@
 //! Virtual-key to [`ime_core::SessionKey`] mapping and self-injected event tagging.
 
-use ime_core::SessionKey;
+use ime_core::{KeyState, Modifiers, SessionKey};
+
+/// Virtual-key code for the US keyboard grave/tilde key (`VK_OEM_3`).
+pub const VK_OEM_3: u32 = 0xC0;
+
+/// Returns whether the event is the Alt+grave single-word bypass hotkey.
+#[must_use]
+pub const fn is_word_bypass_hotkey(vk: u32, key_state: KeyState, modifiers: Modifiers) -> bool {
+    vk == VK_OEM_3
+        && matches!(key_state, KeyState::Down)
+        && modifiers.alt
+        && !modifiers.ctrl
+        && !modifiers.shift
+        && !modifiers.win
+}
 
 /// Magic tag placed in `dwExtraInfo` on synthetic `SendInput` events so the keyboard hook
 /// recognizes and ignores its own injected keystrokes.
@@ -65,7 +79,7 @@ pub const fn vk_to_session_key(vk: u32, shift: bool, caps_lock: bool) -> Session
         0xBD => SessionKey::Char(if shift { '_' } else { '-' }),  // VK_OEM_MINUS
         0xBE => SessionKey::Char(if shift { '>' } else { '.' }),  // VK_OEM_PERIOD
         0xBF => SessionKey::Char(if shift { '?' } else { '/' }),  // VK_OEM_2
-        0xC0 => SessionKey::Char(if shift { '~' } else { '`' }),  // VK_OEM_3
+        VK_OEM_3 => SessionKey::Char(if shift { '~' } else { '`' }),
         0xDB => SessionKey::Char(if shift { '{' } else { '[' }),  // VK_OEM_4
         0xDC => SessionKey::Char(if shift { '|' } else { '\\' }), // VK_OEM_5
         0xDD => SessionKey::Char(if shift { '}' } else { ']' }),  // VK_OEM_6
