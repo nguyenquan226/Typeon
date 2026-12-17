@@ -135,7 +135,10 @@ fn simulated_vk_stream_types_tieng_viet_through_session_and_injector() {
                                 screen.push(ch);
                             }
                         }
-                        InjectEvent::BackspaceUp | InjectEvent::UnicodeUp(_) => {}
+                        InjectEvent::BackspaceUp
+                        | InjectEvent::EnterDown
+                        | InjectEvent::EnterUp
+                        | InjectEvent::UnicodeUp(_) => {}
                     }
                 }
             }

@@ -1,17 +1,22 @@
 //! OS-independent typing session coordinator for Typeon.
 //!
 //! Manages word boundaries, reset events, mode priority rules (password fields,
-//! excluded apps, per-app rules, remembered modes, global default), and V/E toggle hotkeys.
+//! excluded apps, per-app rules, remembered modes, global default), V/E toggle hotkeys,
+//! text-expansion macros (`FR-12`), and per-word temporary bypass (`FR-16`).
 
 #![forbid(unsafe_code)]
 
 mod hotkey;
+pub mod macros;
 
 use std::collections::HashMap;
 
-use ime_engine::{Edit, Engine, EngineConfig, EngineResult, InputMethodKind, KeyInput, ToneStyle};
+use ime_engine::{
+    Edit, Engine, EngineConfig, EngineResult, InputMethodKind, KeyInput, ToneStyle, compute_edit,
+};
 
 use crate::hotkey::{HotkeyDetector, HotkeyOutcome};
+pub use crate::macros::{MacroTable, apply_macro_casing, prefers_clipboard_paste};
 
 /// Active typing mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -111,6 +116,12 @@ pub struct SessionConfig {
     pub toggle_hotkey: ToggleHotkey,
     /// Per-application rules (exclusion list and mode overrides).
     pub app_rules: Vec<AppRule>,
+    /// Whether text-expansion macros are enabled.
+    pub macro_enabled: bool,
+    /// Whether macros also expand while in English mode (never in password fields).
+    pub macro_in_english_mode: bool,
+    /// Active macro expansion table.
+    pub macros: MacroTable,
 }
 
 impl Default for SessionConfig {
@@ -120,6 +131,9 @@ impl Default for SessionConfig {
             default_mode: InputMode::Vietnamese,
             toggle_hotkey: ToggleHotkey::CtrlShift,
             app_rules: Vec::new(),
+            macro_enabled: true,
+            macro_in_english_mode: false,
+            macros: MacroTable::new(),
         }
     }
 }
@@ -151,7 +165,7 @@ pub enum SessionOutput {
     Replace(Edit),
     /// Swallow the word-break key, apply `edit` first, and then re-emit the word-break key.
     CommitAndPass {
-        /// Pending edit produced by committing the current syllable.
+        /// Pending edit produced by committing the current syllable or expanding a macro.
         edit: Edit,
     },
     /// Swallow the key without emitting any text (e.g. `Alt+Z` toggle hotkey).
@@ -167,7 +181,8 @@ pub struct SessionResponse {
     pub mode_changed: Option<InputMode>,
 }
 
-/// Stateful typing session coordinating [`Engine`], hotkeys, and per-app mode rules.
+/// Stateful typing session coordinating [`Engine`], hotkeys, macros, per-word bypass,
+/// and per-app mode rules.
 #[derive(Debug, Clone)]
 pub struct Session {
     config: SessionConfig,
@@ -176,6 +191,8 @@ pub struct Session {
     current_window: WindowContext,
     remembered_modes: HashMap<String, InputMode>,
     hotkey: HotkeyDetector,
+    english_word: String,
+    bypass_word: bool,
 }
 
 impl Session {
@@ -191,6 +208,8 @@ impl Session {
             current_window: WindowContext::default(),
             remembered_modes: HashMap::new(),
             hotkey: HotkeyDetector::default(),
+            english_word: String::new(),
+            bypass_word: false,
         }
     }
 
@@ -204,6 +223,29 @@ impl Session {
     #[must_use]
     pub fn display(&self) -> &str {
         self.engine.display()
+    }
+
+    /// Returns `true` while Vietnamese typing is temporarily bypassed for the current word (`FR-16`).
+    #[must_use]
+    pub fn is_word_bypassed(&self) -> bool {
+        self.bypass_word
+    }
+
+    /// Temporarily disables Vietnamese transformation for the remainder of the current word
+    /// (automatically re-enabled on the next word boundary, click, or focus change).
+    ///
+    /// If the current word has already been transformed, returns an [`Edit`] restoring it to
+    /// its raw keystrokes immediately.
+    pub fn bypass_current_word(&mut self) -> Option<Edit> {
+        self.bypass_word = true;
+        self.english_word.clear();
+        let edit = if self.engine.display() != self.engine.raw_keys() {
+            Some(compute_edit(self.engine.display(), self.engine.raw_keys()))
+        } else {
+            None
+        };
+        self.engine.reset();
+        edit
     }
 
     /// Returns the effective V/E mode for the current window context according to priority rules:
@@ -241,7 +283,7 @@ impl Session {
     pub fn handle_event(&mut self, event: SessionEvent) -> SessionResponse {
         match event {
             SessionEvent::MouseClick => {
-                self.engine.reset();
+                self.reset_word_state();
                 SessionResponse {
                     output: SessionOutput::PassThrough,
                     mode_changed: None,
@@ -249,7 +291,7 @@ impl Session {
             }
             SessionEvent::FocusChanged(window) => {
                 let prev = self.effective_mode();
-                self.engine.reset();
+                self.reset_word_state();
                 self.hotkey.reset();
                 self.current_window = window;
                 let next = self.effective_mode();
@@ -264,6 +306,12 @@ impl Session {
                 modifiers,
             } => self.handle_key(key, state, modifiers),
         }
+    }
+
+    fn reset_word_state(&mut self) {
+        self.engine.reset();
+        self.english_word.clear();
+        self.bypass_word = false;
     }
 
     fn handle_key(
@@ -306,7 +354,7 @@ impl Session {
                 key,
                 SessionKey::Ctrl | SessionKey::Shift | SessionKey::Alt | SessionKey::Win
             ) {
-                self.engine.reset();
+                self.reset_word_state();
             }
             return SessionResponse {
                 output: SessionOutput::PassThrough,
@@ -314,9 +362,37 @@ impl Session {
             };
         }
 
-        // In English mode (including password fields and excluded apps), never buffer or transform.
+        // Never buffer or expand anything inside password fields (NFR-05).
+        if self.current_window.is_password {
+            self.reset_word_state();
+            return SessionResponse {
+                output: SessionOutput::PassThrough,
+                mode_changed: None,
+            };
+        }
+
+        // Handle English mode (optional macro expansion when enabled and not excluded).
         if self.effective_mode() == InputMode::English {
             self.engine.reset();
+            self.bypass_word = false;
+            let output = self.handle_english_mode_key(key);
+            return SessionResponse {
+                output,
+                mode_changed: None,
+            };
+        }
+
+        // Handle temporary 1-word bypass (FR-16).
+        if self.bypass_word {
+            match key {
+                SessionKey::Enter | SessionKey::Tab | SessionKey::Navigation => {
+                    self.bypass_word = false;
+                }
+                SessionKey::Char(ch) if !self.is_word_char(ch) => {
+                    self.bypass_word = false;
+                }
+                _ => {}
+            }
             return SessionResponse {
                 output: SessionOutput::PassThrough,
                 mode_changed: None,
@@ -325,12 +401,9 @@ impl Session {
 
         let output = match key {
             SessionKey::Backspace => map_engine_result(self.engine.process(KeyInput::Backspace)),
-            SessionKey::Enter | SessionKey::Tab => match self.engine.commit() {
-                Some(edit) => SessionOutput::CommitAndPass { edit },
-                None => SessionOutput::PassThrough,
-            },
+            SessionKey::Enter | SessionKey::Tab => self.commit_vietnamese_word(),
             SessionKey::Navigation => {
-                self.engine.reset();
+                self.reset_word_state();
                 SessionOutput::PassThrough
             }
             SessionKey::Ctrl
@@ -342,10 +415,7 @@ impl Session {
                 if self.is_word_char(ch) {
                     map_engine_result(self.engine.process(KeyInput::Char(ch)))
                 } else {
-                    match self.engine.commit() {
-                        Some(edit) => SessionOutput::CommitAndPass { edit },
-                        None => SessionOutput::PassThrough,
-                    }
+                    self.commit_vietnamese_word()
                 }
             }
         };
@@ -353,6 +423,64 @@ impl Session {
         SessionResponse {
             output,
             mode_changed: None,
+        }
+    }
+
+    fn commit_vietnamese_word(&mut self) -> SessionOutput {
+        if self.config.macro_enabled && !self.engine.display().is_empty() {
+            let typed = self.engine.display().to_string();
+            if let Some(expanded) = self.config.macros.expand(&typed) {
+                let edit = compute_edit(&typed, &expanded);
+                self.engine.reset();
+                return SessionOutput::CommitAndPass { edit };
+            }
+        }
+
+        match self.engine.commit() {
+            Some(edit) => SessionOutput::CommitAndPass { edit },
+            None => SessionOutput::PassThrough,
+        }
+    }
+
+    fn handle_english_mode_key(&mut self, key: SessionKey) -> SessionOutput {
+        let allow_macro = self.config.macro_enabled
+            && self.config.macro_in_english_mode
+            && !self.is_mode_locked()
+            && !self.config.macros.is_empty();
+
+        if !allow_macro {
+            self.english_word.clear();
+            return SessionOutput::PassThrough;
+        }
+
+        match key {
+            SessionKey::Char(ch) if ch.is_alphanumeric() => {
+                self.english_word.push(ch);
+                SessionOutput::PassThrough
+            }
+            SessionKey::Backspace => {
+                self.english_word.pop();
+                SessionOutput::PassThrough
+            }
+            SessionKey::Enter | SessionKey::Tab | SessionKey::Char(_) => {
+                let output = if let Some(expanded) = self.config.macros.expand(&self.english_word) {
+                    let edit = compute_edit(&self.english_word, &expanded);
+                    SessionOutput::CommitAndPass { edit }
+                } else {
+                    SessionOutput::PassThrough
+                };
+                self.english_word.clear();
+                output
+            }
+            SessionKey::Navigation => {
+                self.english_word.clear();
+                SessionOutput::PassThrough
+            }
+            SessionKey::Ctrl
+            | SessionKey::Shift
+            | SessionKey::Alt
+            | SessionKey::Win
+            | SessionKey::Other => SessionOutput::PassThrough,
         }
     }
 
@@ -393,7 +521,7 @@ impl Session {
             InputMode::Vietnamese => InputMode::English,
             InputMode::English => InputMode::Vietnamese,
         };
-        self.engine.reset();
+        self.reset_word_state();
         if !self.current_window.process_name.is_empty() {
             let key = self.current_window.process_name.to_ascii_lowercase();
             self.remembered_modes.insert(key, next);
@@ -407,12 +535,22 @@ impl Session {
     pub fn set_input_method(&mut self, method: InputMethodKind) {
         self.config.engine.input_method = method;
         self.engine = Engine::new(self.config.engine.clone());
+        self.bypass_word = false;
     }
 
     /// Switches the active tone placement rule (Old or New) and resets the current syllable buffer.
     pub fn set_tone_style(&mut self, style: ToneStyle) {
         self.config.engine.tone_style = style;
         self.engine = Engine::new(self.config.engine.clone());
+        self.bypass_word = false;
+    }
+
+    /// Enables or disables Vietnamese spell checking and invalid-word restoration.
+    pub fn set_spell_check(&mut self, enabled: bool) {
+        self.config.engine.spell_check = enabled;
+        self.config.engine.restore_invalid = enabled;
+        self.engine = Engine::new(self.config.engine.clone());
+        self.bypass_word = false;
     }
 }
 

@@ -1,7 +1,8 @@
 //! 3-state Vietnamese syllable spell checker (`Valid`, `Incomplete`, `Invalid`).
 
-use crate::Tone;
-use crate::transform::{LetterCell, ParsedSyllable, nucleus_start_index};
+use crate::transform::{LetterCell, ParsedSyllable, nucleus_start_index, render_parsed};
+use crate::unicode::strip_tone_lowercase;
+use crate::{Tone, ToneStyle};
 
 /// Result of checking a Vietnamese syllable against spelling rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +57,53 @@ pub(crate) fn is_plain_cancelled_ascii(parsed: &ParsedSyllable) -> bool {
             let plain = render_plain_lowercase(cells);
             matches!(plain.as_str(), "dd" | "w")
         }
+    }
+}
+
+/// Evaluates a parsed syllable against Vietnamese spelling rules and optional user exceptions
+/// (e.g. proper names and place names such as `Đắk`, `Lắk`).
+pub(crate) fn check_parsed_with_exceptions(
+    parsed: &ParsedSyllable,
+    tone_style: ToneStyle,
+    exceptions: &[String],
+) -> SpellStatus {
+    if !exceptions.is_empty()
+        && !parsed.cells.is_empty()
+        && let Some(status) = match_exception(parsed, tone_style, exceptions)
+    {
+        return status;
+    }
+    check_parsed(parsed)
+}
+
+fn match_exception(
+    parsed: &ParsedSyllable,
+    tone_style: ToneStyle,
+    exceptions: &[String],
+) -> Option<SpellStatus> {
+    let rendered_lower: String = render_parsed(parsed, tone_style).to_lowercase();
+    let rendered_no_tone: String = rendered_lower.chars().map(strip_tone_lowercase).collect();
+
+    let mut matched_prefix = false;
+    for word in exceptions {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let exc_lower = trimmed.to_lowercase();
+        if exc_lower == rendered_lower {
+            return Some(SpellStatus::Valid);
+        }
+        let exc_no_tone: String = exc_lower.chars().map(strip_tone_lowercase).collect();
+        if exc_lower.starts_with(&rendered_lower) || exc_no_tone.starts_with(&rendered_no_tone) {
+            matched_prefix = true;
+        }
+    }
+
+    if matched_prefix {
+        Some(SpellStatus::Incomplete)
+    } else {
+        None
     }
 }
 
