@@ -199,3 +199,71 @@ fn exception_dictionary_allows_dak_lak_and_restores_incomplete_prefix() {
     }
     assert_eq!(screen, "Ddawk");
 }
+
+#[test]
+fn standalone_vietnamese_letters_are_not_restored_on_commit() {
+    // Telex standalone â, ă, đ (including uppercase variants)
+    for (input, expected) in [
+        ("aa", "â"),
+        ("AA", "Â"),
+        ("Aa", "Â"),
+        ("aw", "ă"),
+        ("AW", "Ă"),
+        ("Aw", "Ă"),
+        ("dd", "đ"),
+        ("DD", "Đ"),
+        ("Dd", "Đ"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: InputMethodKind::Telex,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, input),
+            expected,
+            "standalone Telex letter {input:?} should not be restored on commit"
+        );
+    }
+
+    // VNI standalone â, ă, đ
+    for (input, expected) in [("a6", "â"), ("a8", "ă"), ("d9", "đ"), ("D9", "Đ")] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: InputMethodKind::Vni,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, input),
+            expected,
+            "standalone VNI letter {input:?} should not be restored on commit"
+        );
+    }
+}
+
+#[test]
+fn explicit_tone_removal_keeps_untoned_checked_syllable_on_commit() {
+    // Telex: user explicitly pressed `z` to strip tone from `được` -> keep `đươc`.
+    let mut telex = Engine::new(EngineConfig {
+        input_method: InputMethodKind::Telex,
+        spell_check: true,
+        restore_invalid: true,
+        ..EngineConfig::default()
+    });
+    assert_eq!(type_and_commit(&mut telex, "dduowcjz"), "đươc");
+
+    // VNI: user explicitly pressed `0` to strip tone from `được` -> keep `đươc`.
+    let mut vni = Engine::new(EngineConfig {
+        input_method: InputMethodKind::Vni,
+        spell_check: true,
+        restore_invalid: true,
+        ..EngineConfig::default()
+    });
+    assert_eq!(type_and_commit(&mut vni, "d9u7o7c50"), "đươc");
+
+    // Without explicit tone removal, incomplete checked syllable still restores.
+    let mut plain = Engine::new(EngineConfig::default());
+    assert_eq!(type_and_commit(&mut plain, "dduowc"), "dduowc");
+}

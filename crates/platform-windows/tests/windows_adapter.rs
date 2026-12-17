@@ -7,8 +7,9 @@ use ime_core::{
 };
 use ime_engine::Edit;
 use ime_platform_windows::inject::{
-    InjectEvent, build_bypass_restore_events, build_clipboard_paste_events, build_edit_events,
-    build_edit_events_with_strategy,
+    InjectEvent, TrailingKey, build_bypass_restore_events, build_clipboard_paste_events,
+    build_commit_events_with_strategy, build_edit_events, build_edit_events_with_strategy,
+    split_commit_events,
 };
 use ime_platform_windows::keymap::{
     INJECTED_EXTRA_INFO, VK_OEM_3, is_self_injected, is_word_bypass_hotkey, vk_to_session_key,
@@ -145,6 +146,8 @@ fn simulated_vk_stream_types_tieng_viet_through_session_and_injector() {
                         InjectEvent::BackspaceUp
                         | InjectEvent::EnterDown
                         | InjectEvent::EnterUp
+                        | InjectEvent::TabDown
+                        | InjectEvent::TabUp
                         | InjectEvent::ShiftDown
                         | InjectEvent::ShiftUp
                         | InjectEvent::LeftDown
@@ -336,6 +339,8 @@ fn simulated_vk_stream_supports_alt_backtick_mid_word_and_pre_word_bypass() {
                 InjectEvent::BackspaceUp
                 | InjectEvent::EnterDown
                 | InjectEvent::EnterUp
+                | InjectEvent::TabDown
+                | InjectEvent::TabUp
                 | InjectEvent::ShiftDown
                 | InjectEvent::ShiftUp
                 | InjectEvent::LeftDown
@@ -420,4 +425,69 @@ fn simulated_vk_stream_supports_alt_backtick_mid_word_and_pre_word_bypass() {
         feed_vk(&mut session, &mut screen, vk, none);
     }
     assert_eq!(screen, "tieengs vieetj việt");
+}
+
+#[test]
+fn commit_events_place_enter_and_tab_after_delete_and_insert() {
+    let edit = Edit {
+        backspaces: 2,
+        insert: "ab".to_string(),
+    };
+
+    let with_enter = build_commit_events_with_strategy(
+        &edit,
+        Some(TrailingKey::Enter),
+        OutputStrategy::Backspace,
+    );
+    assert_eq!(
+        with_enter,
+        vec![
+            InjectEvent::BackspaceDown,
+            InjectEvent::BackspaceUp,
+            InjectEvent::BackspaceDown,
+            InjectEvent::BackspaceUp,
+            InjectEvent::UnicodeDown(u16::from(b'a')),
+            InjectEvent::UnicodeUp(u16::from(b'a')),
+            InjectEvent::UnicodeDown(u16::from(b'b')),
+            InjectEvent::UnicodeUp(u16::from(b'b')),
+            InjectEvent::EnterDown,
+            InjectEvent::EnterUp,
+        ]
+    );
+
+    let with_tab =
+        build_commit_events_with_strategy(&edit, Some(TrailingKey::Tab), OutputStrategy::Backspace);
+    assert_eq!(
+        with_tab.get(with_tab.len().saturating_sub(2)..),
+        Some(&[InjectEvent::TabDown, InjectEvent::TabUp][..])
+    );
+}
+
+#[test]
+fn split_commit_events_separates_delete_phase_from_insert_and_trailing() {
+    let edit = Edit {
+        backspaces: 2,
+        insert: "đ".to_string(),
+    };
+    let (delete_phase, insert_phase) =
+        split_commit_events(&edit, Some(TrailingKey::Enter), OutputStrategy::Backspace);
+
+    assert_eq!(
+        delete_phase,
+        vec![
+            InjectEvent::BackspaceDown,
+            InjectEvent::BackspaceUp,
+            InjectEvent::BackspaceDown,
+            InjectEvent::BackspaceUp,
+        ]
+    );
+    assert_eq!(
+        insert_phase,
+        vec![
+            InjectEvent::UnicodeDown('đ' as u16),
+            InjectEvent::UnicodeUp('đ' as u16),
+            InjectEvent::EnterDown,
+            InjectEvent::EnterUp,
+        ]
+    );
 }

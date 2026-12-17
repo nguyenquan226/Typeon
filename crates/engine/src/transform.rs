@@ -79,6 +79,7 @@ pub(crate) struct ParsedSyllable {
     pub(crate) cells: Vec<LetterCell>,
     pub(crate) tone: Tone,
     pub(crate) has_cancelled_transform: bool,
+    pub(crate) tone_explicitly_removed: bool,
     tone_raw_indices: Vec<usize>,
 }
 
@@ -153,6 +154,7 @@ pub(crate) fn parse_raw(raw: &str, method: &dyn InputMethod) -> ParsedSyllable {
     let mut tone = Tone::Level;
     let mut tone_raw_indices: Vec<usize> = Vec::new();
     let mut locks = TransformLocks::default();
+    let mut tone_explicitly_removed = false;
 
     for (raw_idx, key) in raw.chars().enumerate() {
         let current = build_syllable(&cells, tone);
@@ -161,6 +163,7 @@ pub(crate) fn parse_raw(raw: &str, method: &dyn InputMethod) -> ParsedSyllable {
             Action::SetTone(Tone::Level) => {
                 tone = Tone::Level;
                 tone_raw_indices.push(raw_idx);
+                tone_explicitly_removed = true;
             }
             Action::SetTone(new_tone) => {
                 if locks.tone {
@@ -174,6 +177,7 @@ pub(crate) fn parse_raw(raw: &str, method: &dyn InputMethod) -> ParsedSyllable {
                 } else {
                     tone = new_tone;
                     tone_raw_indices.push(raw_idx);
+                    tone_explicitly_removed = false;
                 }
             }
             Action::Stroke => apply_stroke(&mut cells, key, raw_idx, &mut locks),
@@ -189,6 +193,7 @@ pub(crate) fn parse_raw(raw: &str, method: &dyn InputMethod) -> ParsedSyllable {
         cells,
         tone,
         has_cancelled_transform: locks.any(),
+        tone_explicitly_removed,
         tone_raw_indices,
     }
 }
