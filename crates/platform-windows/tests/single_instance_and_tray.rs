@@ -67,3 +67,35 @@ fn autostart_run_command_quotes_executable_path() {
     let cmd = format_run_command(Path::new(r"C:\Program Files\Typeon\typeon.exe"));
     assert_eq!(cmd, r#""C:\Program Files\Typeon\typeon.exe""#);
 }
+
+#[test]
+fn resilience_policy_enforces_idle_threshold_and_cooldown() {
+    use core::time::Duration;
+
+    use ime_platform_windows::resilience::{
+        IDLE_REINSTALL_THRESHOLD, MIN_REINSTALL_COOLDOWN, should_reinstall_on_idle_focus,
+        should_reinstall_on_system_event,
+    };
+
+    // Too recent keystroke -> do not reinstall.
+    assert!(!should_reinstall_on_idle_focus(
+        Duration::from_secs(10),
+        MIN_REINSTALL_COOLDOWN
+    ));
+
+    // Idle long enough, but cooldown not elapsed -> do not reinstall.
+    assert!(!should_reinstall_on_idle_focus(
+        IDLE_REINSTALL_THRESHOLD,
+        Duration::from_secs(1)
+    ));
+
+    // Both idle threshold and cooldown satisfied -> reinstall.
+    assert!(should_reinstall_on_idle_focus(
+        IDLE_REINSTALL_THRESHOLD,
+        MIN_REINSTALL_COOLDOWN
+    ));
+
+    // System unlock/resume respects cooldown.
+    assert!(!should_reinstall_on_system_event(Duration::from_secs(2)));
+    assert!(should_reinstall_on_system_event(MIN_REINSTALL_COOLDOWN));
+}
