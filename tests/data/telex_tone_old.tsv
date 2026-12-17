@@ -1,0 +1,56 @@
+# input	expected	method
+# qu / gi onset splitting
+quas	quá	telex
+quaf	quà	telex
+quys	quý	telex
+quef	què	telex
+quans	quán	telex
+quyeenr	quyển	telex
+QUAS	QUÁ	telex
+gif	gì	telex
+giaf	già	telex
+giaos	giáo	telex
+giuwax	giữa	telex
+gioif	giòi	telex
+giuowngf	giường	telex
+GIAF	GIÀ	telex
+# Old tone style: oa, oe, uy without coda -> first vowel
+hoaf	hòa	telex
+toas	tóa	telex
+hoef	hòe	telex
+khoer	khỏe	telex
+thuys	thúy	telex
+tuyj	tụy	telex
+luys	lúy	telex
+# With coda -> last vowel of nucleus (same in old and new)
+toans	toán	telex
+hoangf	hoàng	telex
+khoets	khoét	telex
+tuyeetj	tuyệt	telex
+huychs	huých	telex
+# Other 2-vowel nuclei without coda -> first vowel
+mais	mái	telex
+muaf	mùa	telex
+mias	mía	telex
+# 3-vowel nuclei without coda -> middle vowel
+ngoaif	ngoài	telex
+khuyur	khuỷu	telex
+khoais	khoái	telex
+nguyeenx	nguyễn	telex
+# uơ exception for th/h/kh without coda, reverting to ươ when coda is added
+thuowr	thuở	telex
+Thuowr	Thuở	telex
+huow	huơ	telex
+khuow	khuơ	telex
+thuowng	thương	telex
+thuowcs	thước	telex
+huowng	hương	telex
+khuowng	khương	telex
+huowu	hươu	telex
+# Free tone placement (typing tone early or late)
+toasn	toán	telex
+tosan	toán	telex
+tiengse	tiếng	telex
+tieseng	tiếng	telex
+hofa	hòa	telex
+dduowjc	được	telex

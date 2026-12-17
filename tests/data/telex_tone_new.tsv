@@ -1,0 +1,34 @@
+# input	expected	method
+# New tone style: oa, oe, uy without coda -> second vowel
+hoaf	hoà	telex
+toas	toá	telex
+hoef	hoè	telex
+khoer	khoẻ	telex
+thuys	thuý	telex
+tuyj	tuỵ	telex
+luys	luý	telex
+hofa	hoà	telex
+# qu / gi onset splitting remains identical
+quas	quá	telex
+quys	quý	telex
+gif	gì	telex
+giaf	già	telex
+giaos	giáo	telex
+giuwax	giữa	telex
+# With coda -> last vowel of nucleus
+toans	toán	telex
+hoangf	hoàng	telex
+khoets	khoét	telex
+huychs	huých	telex
+# Other 2-vowel nuclei without coda -> first vowel
+mais	mái	telex
+muaf	mùa	telex
+mias	mía	telex
+# 3-vowel nuclei without coda -> middle vowel
+ngoaif	ngoài	telex
+khuyur	khuỷu	telex
+khoais	khoái	telex
+# uơ exception
+thuowr	thuở	telex
+thuowng	thương	telex
+huowu	hươu	telex
