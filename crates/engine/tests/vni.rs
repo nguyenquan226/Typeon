@@ -65,6 +65,8 @@ fn vni_vectors_old_style() {
         let mut engine = Engine::new(EngineConfig {
             input_method: InputMethodKind::Vni,
             tone_style: ToneStyle::Old,
+            spell_check: false,
+            restore_invalid: false,
         });
         let screen = simulate_typing(&mut engine, input);
         assert_eq!(
@@ -88,6 +90,7 @@ fn vni_supports_new_tone_style() {
         let mut engine = Engine::new(EngineConfig {
             input_method: InputMethodKind::Vni,
             tone_style: ToneStyle::New,
+            ..EngineConfig::default()
         });
         let screen = simulate_typing(&mut engine, input);
         assert_eq!(screen, expected, "mismatch for {input:?}");
@@ -99,6 +102,7 @@ fn vni_backspace_works_identically_to_telex() {
     let mut engine = Engine::new(EngineConfig {
         input_method: InputMethodKind::Vni,
         tone_style: ToneStyle::Old,
+        ..EngineConfig::default()
     });
     let mut screen = String::new();
     for ch in "tie61ng".chars() {

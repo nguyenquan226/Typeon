@@ -179,6 +179,25 @@ pub struct AppRuleConfig {
     pub mode: Option<ConfigInputMode>,
 }
 
+/// `[typing]` section of `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TypingConfig {
+    /// Validate syllables against Vietnamese spelling rules.
+    pub spell_check: bool,
+    /// Restore raw keystrokes when a word is invalid (or incomplete at commit).
+    pub restore_invalid: bool,
+}
+
+impl Default for TypingConfig {
+    fn default() -> Self {
+        Self {
+            spell_check: true,
+            restore_invalid: true,
+        }
+    }
+}
+
 /// Top-level `config.toml` document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -187,6 +206,8 @@ pub struct AppConfig {
     pub schema_version: u32,
     /// General user preferences.
     pub general: GeneralConfig,
+    /// Typing behavior preferences (spell checking, restore).
+    pub typing: TypingConfig,
     /// Per-application typing rules.
     pub apps: Vec<AppRuleConfig>,
 }
@@ -196,6 +217,7 @@ impl Default for AppConfig {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
             general: GeneralConfig::default(),
+            typing: TypingConfig::default(),
             apps: Vec::new(),
         }
     }
@@ -209,6 +231,8 @@ impl AppConfig {
             engine: EngineConfig {
                 input_method: self.general.input_method.into(),
                 tone_style: self.general.tone_style.into(),
+                spell_check: self.typing.spell_check,
+                restore_invalid: self.typing.restore_invalid,
             },
             default_mode: self.general.default_mode.into(),
             toggle_hotkey: self.general.toggle_hotkey.into(),

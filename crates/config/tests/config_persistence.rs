@@ -50,6 +50,8 @@ fn missing_file_returns_default_and_atomic_save_roundtrips() {
     cfg.general.toggle_hotkey = ConfigToggleHotkey::AltZ;
     cfg.general.default_mode = ConfigInputMode::English;
     cfg.general.autostart = true;
+    cfg.typing.spell_check = false;
+    cfg.typing.restore_invalid = false;
     cfg.apps.push(AppRuleConfig {
         process: "Code.exe".to_string(),
         excluded: false,
@@ -68,6 +70,8 @@ fn missing_file_returns_default_and_atomic_save_roundtrips() {
     let session_cfg = cfg.to_session_config();
     assert_eq!(session_cfg.engine.input_method, InputMethodKind::Vni);
     assert_eq!(session_cfg.engine.tone_style, ToneStyle::New);
+    assert!(!session_cfg.engine.spell_check);
+    assert!(!session_cfg.engine.restore_invalid);
     assert_eq!(session_cfg.toggle_hotkey, ToggleHotkey::AltZ);
     assert_eq!(session_cfg.default_mode, InputMode::English);
     assert_eq!(session_cfg.app_rules.len(), 1);

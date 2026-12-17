@@ -38,6 +38,8 @@ fn type_sequence(method: InputMethodKind, tone_style: ToneStyle, input: &str) ->
     let mut engine = Engine::new(EngineConfig {
         input_method: method,
         tone_style,
+        spell_check: false,
+        restore_invalid: false,
     });
     let mut screen = String::new();
     for ch in input.chars() {
@@ -72,6 +74,7 @@ proptest! {
         let config = EngineConfig {
             input_method: if use_vni { InputMethodKind::Vni } else { InputMethodKind::Telex },
             tone_style: if use_new_tone { ToneStyle::New } else { ToneStyle::Old },
+            ..EngineConfig::default()
         };
         let mut engine = Engine::new(config);
         let mut screen = String::new();

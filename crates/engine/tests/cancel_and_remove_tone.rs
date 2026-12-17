@@ -47,6 +47,8 @@ fn telex_cancel_and_remove_tone_vectors() {
 
         let mut engine = Engine::new(EngineConfig {
             input_method: InputMethodKind::Telex,
+            spell_check: false,
+            restore_invalid: false,
             ..EngineConfig::default()
         });
         let screen = simulate_typing(&mut engine, input);

@@ -57,6 +57,7 @@ fn run_tsv(tsv: &str, tone_style: ToneStyle) {
         let mut engine = Engine::new(EngineConfig {
             input_method: InputMethodKind::Telex,
             tone_style,
+            ..EngineConfig::default()
         });
         let screen = simulate_typing(&mut engine, input);
         assert_eq!(

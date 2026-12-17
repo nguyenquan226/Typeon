@@ -4,11 +4,13 @@
 
 #![forbid(unsafe_code)]
 
+mod spell;
 mod telex;
 mod transform;
 mod unicode;
 mod vni;
 
+pub use spell::SpellStatus;
 pub use telex::Telex;
 pub use vni::Vni;
 
@@ -51,12 +53,27 @@ pub enum InputMethodKind {
 }
 
 /// Configuration for [`Engine`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     /// Active input method.
     pub input_method: InputMethodKind,
     /// Tone placement rule.
     pub tone_style: ToneStyle,
+    /// Whether to validate syllables against Vietnamese spelling rules.
+    pub spell_check: bool,
+    /// Whether to restore raw keystrokes when a syllable is invalid (or incomplete at commit).
+    pub restore_invalid: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            input_method: InputMethodKind::Telex,
+            tone_style: ToneStyle::Old,
+            spell_check: true,
+            restore_invalid: true,
+        }
+    }
 }
 
 /// Structured representation of a Vietnamese syllable.
@@ -180,13 +197,20 @@ impl Engine {
         &self.raw
     }
 
+    /// Evaluates the current syllable against Vietnamese spelling rules.
+    #[must_use]
+    pub fn spell_status(&self) -> SpellStatus {
+        let parsed = self.parse_current();
+        spell::check_parsed(&parsed)
+    }
+
     /// Processes a single key input and returns whether to pass it through or replace text.
     pub fn process(&mut self, key: KeyInput) -> EngineResult {
         match key {
             KeyInput::Char(ch) => {
                 let old = self.display.clone();
                 self.raw.push(ch);
-                self.display = self.render_raw();
+                self.display = self.compute_display();
 
                 let mut unchanged = old.clone();
                 unchanged.push(ch);
@@ -201,8 +225,14 @@ impl Engine {
                     return EngineResult::PassThrough;
                 }
                 let old = self.display.clone();
-                self.raw = self.backspace_raw();
-                self.display = self.render_raw();
+                let parsed = self.parse_current();
+                let restored_mode = self.should_restore_immediately(&parsed);
+                if restored_mode {
+                    self.raw.pop();
+                } else {
+                    self.raw = self.backspace_raw();
+                }
+                self.display = self.compute_display();
 
                 let mut old_minus_last = old.clone();
                 old_minus_last.pop();
@@ -217,11 +247,25 @@ impl Engine {
 
     /// Commits the current word on a word boundary and clears the buffer.
     ///
-    /// Returns an [`Edit`] if the committed text must be updated (e.g. restoring an invalid word).
+    /// Returns an [`Edit`] if the committed text must be restored to raw keystrokes
+    /// (e.g. an incomplete or invalid syllable when `spell_check` and `restore_invalid` are enabled).
     pub fn commit(&mut self) -> Option<Edit> {
+        let parsed = self.parse_current();
+        let should_restore = self.config.spell_check
+            && self.config.restore_invalid
+            && self.display != self.raw
+            && spell::check_parsed(&parsed) != SpellStatus::Valid
+            && !spell::is_plain_cancelled_ascii(&parsed);
+
+        let edit = if should_restore {
+            Some(compute_edit(&self.display, &self.raw))
+        } else {
+            None
+        };
+
         self.raw.clear();
         self.display.clear();
-        None
+        edit
     }
 
     /// Clears the current syllable buffer (e.g. on mouse click, focus change, or arrow keys).
@@ -230,19 +274,33 @@ impl Engine {
         self.display.clear();
     }
 
-    fn render_raw(&self) -> String {
+    fn active_method(&self) -> &dyn InputMethod {
         match self.config.input_method {
-            InputMethodKind::Telex => {
-                transform::render_raw(&self.raw, &Telex, self.config.tone_style)
-            }
-            InputMethodKind::Vni => transform::render_raw(&self.raw, &Vni, self.config.tone_style),
+            InputMethodKind::Telex => &Telex,
+            InputMethodKind::Vni => &Vni,
         }
     }
 
-    fn backspace_raw(&self) -> String {
-        match self.config.input_method {
-            InputMethodKind::Telex => transform::backspace_raw(&self.raw, &Telex),
-            InputMethodKind::Vni => transform::backspace_raw(&self.raw, &Vni),
+    fn parse_current(&self) -> transform::ParsedSyllable {
+        transform::parse_raw(&self.raw, self.active_method())
+    }
+
+    fn should_restore_immediately(&self, parsed: &transform::ParsedSyllable) -> bool {
+        self.config.spell_check
+            && self.config.restore_invalid
+            && spell::check_parsed(parsed) == SpellStatus::Invalid
+            && !spell::is_plain_cancelled_ascii(parsed)
+    }
+
+    fn compute_display(&self) -> String {
+        let parsed = self.parse_current();
+        if self.should_restore_immediately(&parsed) {
+            return self.raw.clone();
         }
+        transform::render_parsed(&parsed, self.config.tone_style)
+    }
+
+    fn backspace_raw(&self) -> String {
+        transform::backspace_raw(&self.raw, self.active_method())
     }
 }

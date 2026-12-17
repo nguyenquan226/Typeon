@@ -5,8 +5,8 @@ use crate::unicode::{Diacritic, VowelBase, compose_d, compose_vowel, vowel_base}
 use crate::{Action, InputMethod, Syllable, Tone, ToneStyle};
 
 #[derive(Debug, Clone)]
-struct LetterCell {
-    base: char,
+pub(crate) struct LetterCell {
+    pub(crate) base: char,
     is_upper: bool,
     diacritic: Diacritic,
     stroked: bool,
@@ -26,7 +26,7 @@ impl LetterCell {
         }
     }
 
-    fn vowel(&self) -> Option<VowelBase> {
+    pub(crate) fn vowel(&self) -> Option<VowelBase> {
         vowel_base(self.base)
     }
 
@@ -40,6 +40,20 @@ impl LetterCell {
         } else {
             self.base
         }
+    }
+
+    pub(crate) fn render_lowercase_level(&self) -> char {
+        if let Some(vb) = self.vowel() {
+            compose_vowel(vb, self.diacritic, Tone::Level, false)
+        } else if self.base == 'd' {
+            compose_d(self.stroked, false)
+        } else {
+            self.base
+        }
+    }
+
+    pub(crate) fn has_vietnamese_mark(&self) -> bool {
+        self.diacritic != Diacritic::None || self.stroked
     }
 }
 
@@ -55,15 +69,22 @@ struct TransformLocks {
     stroke: bool,
 }
 
-struct ParsedSyllable {
-    cells: Vec<LetterCell>,
-    tone: Tone,
+impl TransformLocks {
+    const fn any(&self) -> bool {
+        self.tone || self.circumflex || self.horn || self.breve || self.stroke
+    }
+}
+
+pub(crate) struct ParsedSyllable {
+    pub(crate) cells: Vec<LetterCell>,
+    pub(crate) tone: Tone,
+    pub(crate) has_cancelled_transform: bool,
     tone_raw_indices: Vec<usize>,
 }
 
 /// Returns the index where the vowel nucleus starts, folding `u` in `qu` and `i` in `gi`
 /// into the onset whenever another vowel follows them.
-fn nucleus_start_index(cells: &[LetterCell]) -> Option<usize> {
+pub(crate) fn nucleus_start_index(cells: &[LetterCell]) -> Option<usize> {
     let first_vowel = cells.iter().position(|c| c.vowel().is_some())?;
     let has_following_vowel = cells
         .iter()
@@ -127,7 +148,7 @@ fn build_syllable(cells: &[LetterCell], tone: Tone) -> Syllable {
     }
 }
 
-fn parse_raw(raw: &str, method: &dyn InputMethod) -> ParsedSyllable {
+pub(crate) fn parse_raw(raw: &str, method: &dyn InputMethod) -> ParsedSyllable {
     let mut cells: Vec<LetterCell> = Vec::new();
     let mut tone = Tone::Level;
     let mut tone_raw_indices: Vec<usize> = Vec::new();
@@ -167,14 +188,13 @@ fn parse_raw(raw: &str, method: &dyn InputMethod) -> ParsedSyllable {
     ParsedSyllable {
         cells,
         tone,
+        has_cancelled_transform: locks.any(),
         tone_raw_indices,
     }
 }
 
-/// Recomputes the displayed Vietnamese syllable from raw keystrokes using `method`.
-pub(crate) fn render_raw(raw: &str, method: &dyn InputMethod, tone_style: ToneStyle) -> String {
-    let parsed = parse_raw(raw, method);
-
+/// Renders a previously parsed syllable using `tone_style`.
+pub(crate) fn render_parsed(parsed: &ParsedSyllable, tone_style: ToneStyle) -> String {
     let tone_idx = if parsed.tone == Tone::Level {
         None
     } else {
