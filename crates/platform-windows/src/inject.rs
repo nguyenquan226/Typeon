@@ -12,10 +12,14 @@ pub enum InjectEvent {
     BackspaceDown,
     /// Virtual Backspace key up.
     BackspaceUp,
-    /// Virtual Enter/Return key down (used for `\n` in multiline macros).
+    /// Virtual Enter/Return key down (used for `\n` in multiline macros and commit trailing Enter).
     EnterDown,
     /// Virtual Enter/Return key up.
     EnterUp,
+    /// Virtual Tab key down (used for commit trailing Tab).
+    TabDown,
+    /// Virtual Tab key up.
+    TabUp,
     /// Virtual Shift key down (used by `ShiftLeft` strategy).
     ShiftDown,
     /// Virtual Shift key up.
@@ -42,6 +46,18 @@ pub enum InjectEvent {
     UnicodeUp(u16),
 }
 
+/// Word-boundary key re-emitted at the end of a `CommitAndPass` edit so it never races
+/// ahead of or interleaves with injected Backspaces and replacement characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrailingKey {
+    /// A printable character (e.g. Space or punctuation).
+    Char(char),
+    /// The Enter / Return key.
+    Enter,
+    /// The Tab key.
+    Tab,
+}
+
 /// Converts an [`Edit`] (plus an optional trailing character to re-emit after committing)
 /// into [`InjectEvent`]s using the default [`OutputStrategy::Backspace`].
 #[must_use]
@@ -57,18 +73,46 @@ pub fn build_edit_events_with_strategy(
     trailing_char: Option<char>,
     strategy: OutputStrategy,
 ) -> Vec<InjectEvent> {
-    let mut events = Vec::with_capacity(edit.backspaces * 2 + edit.insert.len() * 2 + 8);
+    build_commit_events_with_strategy(edit, trailing_char.map(TrailingKey::Char), strategy)
+}
+
+/// Splits an [`Edit`] and optional [`TrailingKey`] into `(delete_events, insert_events)` so
+/// callers on Windows 11 Notepad (WinUI 3 / RichEdit) can separate deletion from Unicode
+/// insertion and avoid dropped leading characters.
+#[must_use]
+pub fn split_commit_events(
+    edit: &Edit,
+    trailing: Option<TrailingKey>,
+    strategy: OutputStrategy,
+) -> (Vec<InjectEvent>, Vec<InjectEvent>) {
+    let mut delete_events = Vec::with_capacity(edit.backspaces * 2 + 4);
     append_delete_prefix(
-        &mut events,
+        &mut delete_events,
         edit.backspaces,
         !edit.insert.is_empty(),
         strategy,
     );
-    append_text_events(&mut events, &edit.insert);
-    if let Some(ch) = trailing_char {
-        append_char_events(&mut events, ch);
+
+    let mut insert_events = Vec::with_capacity(edit.insert.len() * 2 + 4);
+    append_text_events(&mut insert_events, &edit.insert);
+    if let Some(key) = trailing {
+        append_trailing_key(&mut insert_events, key);
     }
-    events
+
+    (delete_events, insert_events)
+}
+
+/// Converts an [`Edit`] and optional [`TrailingKey`] into a single [`InjectEvent`] sequence
+/// with the trailing key placed after all deletions and replacement text.
+#[must_use]
+pub fn build_commit_events_with_strategy(
+    edit: &Edit,
+    trailing: Option<TrailingKey>,
+    strategy: OutputStrategy,
+) -> Vec<InjectEvent> {
+    let (mut delete_events, insert_events) = split_commit_events(edit, trailing, strategy);
+    delete_events.extend(insert_events);
+    delete_events
 }
 
 /// Builds the Alt-mask/release prefix followed by an optional restore [`Edit`] for `FR-16`
@@ -99,16 +143,38 @@ pub fn build_clipboard_paste_events(
     trailing_char: Option<char>,
     strategy: OutputStrategy,
 ) -> Vec<InjectEvent> {
+    build_clipboard_paste_events_for_key(backspaces, trailing_char.map(TrailingKey::Char), strategy)
+}
+
+fn build_clipboard_paste_events_for_key(
+    backspaces: usize,
+    trailing: Option<TrailingKey>,
+    strategy: OutputStrategy,
+) -> Vec<InjectEvent> {
     let mut events = Vec::with_capacity(backspaces * 2 + 10);
     append_delete_prefix(&mut events, backspaces, true, strategy);
     events.push(InjectEvent::CtrlDown);
     events.push(InjectEvent::KeyVDown);
     events.push(InjectEvent::KeyVUp);
     events.push(InjectEvent::CtrlUp);
-    if let Some(ch) = trailing_char {
-        append_char_events(&mut events, ch);
+    if let Some(key) = trailing {
+        append_trailing_key(&mut events, key);
     }
     events
+}
+
+fn append_trailing_key(events: &mut Vec<InjectEvent>, key: TrailingKey) {
+    match key {
+        TrailingKey::Char(ch) => append_char_events(events, ch),
+        TrailingKey::Enter => {
+            events.push(InjectEvent::EnterDown);
+            events.push(InjectEvent::EnterUp);
+        }
+        TrailingKey::Tab => {
+            events.push(InjectEvent::TabDown);
+            events.push(InjectEvent::TabUp);
+        }
+    }
 }
 
 fn append_delete_prefix(
@@ -195,12 +261,12 @@ mod win32 {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
         KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_LEFT, VK_LMENU,
-        VK_RETURN, VK_RMENU, VK_SHIFT, VK_V,
+        VK_RETURN, VK_RMENU, VK_SHIFT, VK_TAB, VK_V,
     };
 
     use super::{
-        InjectEvent, build_bypass_restore_events, build_clipboard_paste_events,
-        build_edit_events_with_strategy,
+        InjectEvent, TrailingKey, build_bypass_restore_events,
+        build_clipboard_paste_events_for_key, split_commit_events,
     };
     use crate::keymap::INJECTED_EXTRA_INFO;
 
@@ -231,6 +297,8 @@ mod win32 {
                 InjectEvent::BackspaceUp => make_key_input(VK_BACK, 0, KEYEVENTF_KEYUP),
                 InjectEvent::EnterDown => make_key_input(VK_RETURN, 0, KEYBD_EVENT_FLAGS(0)),
                 InjectEvent::EnterUp => make_key_input(VK_RETURN, 0, KEYEVENTF_KEYUP),
+                InjectEvent::TabDown => make_key_input(VK_TAB, 0, KEYBD_EVENT_FLAGS(0)),
+                InjectEvent::TabUp => make_key_input(VK_TAB, 0, KEYEVENTF_KEYUP),
                 InjectEvent::ShiftDown => make_key_input(VK_SHIFT, 0, KEYBD_EVENT_FLAGS(0)),
                 InjectEvent::ShiftUp => make_key_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
                 InjectEvent::LeftDown => make_key_input(VK_LEFT, 0, KEYBD_EVENT_FLAGS(0)),
@@ -282,14 +350,33 @@ mod win32 {
         trailing_char: Option<char>,
         strategy: OutputStrategy,
     ) -> Result<(), u32> {
+        send_commit_with_strategy(edit, trailing_char.map(TrailingKey::Char), strategy)
+    }
+
+    /// Sends the given [`Edit`] and optional [`TrailingKey`] (`Char`, `Enter`, or `Tab`) using
+    /// `strategy`, separating the deletion phase from insertion by a brief pause so Windows 11
+    /// Notepad finishes applying Backspaces before receiving Unicode characters.
+    pub fn send_commit_with_strategy(
+        edit: &Edit,
+        trailing: Option<TrailingKey>,
+        strategy: OutputStrategy,
+    ) -> Result<(), u32> {
         if prefers_clipboard_paste(&edit.insert)
-            && paste_via_clipboard(edit, trailing_char, strategy).is_ok()
+            && paste_via_clipboard(edit, trailing, strategy).is_ok()
         {
             return Ok(());
         }
 
-        let events = build_edit_events_with_strategy(edit, trailing_char, strategy);
-        send_events(events)
+        let (delete_events, insert_events) = split_commit_events(edit, trailing, strategy);
+        if !delete_events.is_empty() && !insert_events.is_empty() {
+            send_events(delete_events)?;
+            std::thread::sleep(Duration::from_millis(2));
+            send_events(insert_events)
+        } else if !delete_events.is_empty() {
+            send_events(delete_events)
+        } else {
+            send_events(insert_events)
+        }
     }
 
     fn read_clipboard_utf16() -> Option<Vec<u16>> {
@@ -378,14 +465,14 @@ mod win32 {
 
     fn paste_via_clipboard(
         edit: &Edit,
-        trailing_char: Option<char>,
+        trailing: Option<TrailingKey>,
         strategy: OutputStrategy,
     ) -> Result<(), ()> {
         let previous = read_clipboard_utf16();
         let units: Vec<u16> = edit.insert.encode_utf16().collect();
         write_clipboard_utf16(&units)?;
 
-        let events = build_clipboard_paste_events(edit.backspaces, trailing_char, strategy);
+        let events = build_clipboard_paste_events_for_key(edit.backspaces, trailing, strategy);
         let send_res = send_events(events).map_err(|_| ());
 
         // Restore previous clipboard text asynchronously after the target app processes Ctrl+V.
@@ -403,4 +490,6 @@ mod win32 {
 }
 
 #[cfg(windows)]
-pub use win32::{send_bypass_restore, send_edit, send_edit_with_strategy};
+pub use win32::{
+    send_bypass_restore, send_commit_with_strategy, send_edit, send_edit_with_strategy,
+};

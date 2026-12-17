@@ -60,6 +60,17 @@ pub(crate) fn is_plain_cancelled_ascii(parsed: &ParsedSyllable) -> bool {
     }
 }
 
+/// Returns `true` when `parsed` is a single standalone Vietnamese letter with a diacritic
+/// or stroke (e.g. `â`, `ă`, `đ`, uppercase or lowercase) and no tone mark.
+pub(crate) fn is_standalone_vietnamese_letter(parsed: &ParsedSyllable) -> bool {
+    parsed.cells.len() == 1
+        && parsed.tone == Tone::Level
+        && parsed
+            .cells
+            .first()
+            .is_some_and(|c| c.has_vietnamese_mark())
+}
+
 /// Evaluates a parsed syllable against Vietnamese spelling rules and optional user exceptions
 /// (e.g. proper names and place names such as `Đắk`, `Lắk`).
 pub(crate) fn check_parsed_with_exceptions(

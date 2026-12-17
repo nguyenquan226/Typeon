@@ -267,7 +267,9 @@ impl Engine {
             && self.config.restore_invalid
             && self.display != self.raw
             && status != SpellStatus::Valid
-            && !spell::is_plain_cancelled_ascii(&parsed);
+            && !spell::is_plain_cancelled_ascii(&parsed)
+            && !spell::is_standalone_vietnamese_letter(&parsed)
+            && !(status == SpellStatus::Incomplete && parsed.tone_explicitly_removed);
 
         let edit = if should_restore {
             Some(compute_edit(&self.display, &self.raw))

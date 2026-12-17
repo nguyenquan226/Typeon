@@ -31,7 +31,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PWSTR;
 
-use crate::inject::{send_bypass_restore, send_edit_with_strategy};
+use crate::inject::{
+    TrailingKey, send_bypass_restore, send_commit_with_strategy, send_edit_with_strategy,
+};
 use crate::keymap::{VK_OEM_3, is_self_injected, is_word_bypass_hotkey, vk_to_session_key};
 use crate::password::PasswordProbeWorker;
 use crate::resilience::{should_reinstall_on_idle_focus, should_reinstall_on_system_event};
@@ -539,13 +541,15 @@ fn handle_keyboard_event(w_param: WPARAM, l_param: LPARAM) -> bool {
         SessionOutput::Replace(edit) => send_edit_with_strategy(&edit, None, strategy).is_ok(),
         SessionOutput::CommitAndPass { edit } => {
             let trailing = match session_key {
-                SessionKey::Char(ch) => Some(ch),
+                SessionKey::Char(ch) => Some(TrailingKey::Char(ch)),
+                SessionKey::Enter => Some(TrailingKey::Enter),
+                SessionKey::Tab => Some(TrailingKey::Tab),
                 _ => None,
             };
             if trailing.is_some() {
-                send_edit_with_strategy(&edit, trailing, strategy).is_ok()
+                send_commit_with_strategy(&edit, trailing, strategy).is_ok()
             } else {
-                let _ = send_edit_with_strategy(&edit, None, strategy);
+                let _ = send_commit_with_strategy(&edit, None, strategy);
                 false
             }
         }
