@@ -9,7 +9,7 @@ mod hotkey;
 
 use std::collections::HashMap;
 
-use ime_engine::{Edit, Engine, EngineConfig, EngineResult, InputMethodKind, KeyInput};
+use ime_engine::{Edit, Engine, EngineConfig, EngineResult, InputMethodKind, KeyInput, ToneStyle};
 
 use crate::hotkey::{HotkeyDetector, HotkeyOutcome};
 
@@ -383,7 +383,9 @@ impl Session {
         self.matching_rule().is_some_and(|r| r.excluded)
     }
 
-    fn toggle_mode(&mut self) -> Option<InputMode> {
+    /// Toggles the active mode between Vietnamese and English for the current window/global
+    /// state, unless locked by a password field or excluded app rule.
+    pub fn toggle_mode(&mut self) -> Option<InputMode> {
         if self.is_mode_locked() {
             return None;
         }
@@ -399,6 +401,18 @@ impl Session {
             self.global_mode = next;
         }
         Some(next)
+    }
+
+    /// Switches the active input method (Telex or VNI) and resets the current syllable buffer.
+    pub fn set_input_method(&mut self, method: InputMethodKind) {
+        self.config.engine.input_method = method;
+        self.engine = Engine::new(self.config.engine.clone());
+    }
+
+    /// Switches the active tone placement rule (Old or New) and resets the current syllable buffer.
+    pub fn set_tone_style(&mut self, style: ToneStyle) {
+        self.config.engine.tone_style = style;
+        self.engine = Engine::new(self.config.engine.clone());
     }
 }
 

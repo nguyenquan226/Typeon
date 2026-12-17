@@ -5,7 +5,7 @@ use ime_core::{
     AppRule, InputMode, KeyState, Modifiers, Session, SessionConfig, SessionEvent, SessionKey,
     SessionOutput, ToggleHotkey, WindowContext,
 };
-use ime_engine::{EngineConfig, InputMethodKind};
+use ime_engine::{EngineConfig, InputMethodKind, ToneStyle};
 
 fn key_down(key: SessionKey, modifiers: Modifiers) -> SessionEvent {
     SessionEvent::Key {
@@ -278,4 +278,28 @@ fn alt_z_hotkey_toggles_mode_and_consumes_key() {
     assert_eq!(resp2.output, SessionOutput::Consume);
     assert_eq!(resp2.mode_changed, Some(InputMode::Vietnamese));
     assert_eq!(session.effective_mode(), InputMode::Vietnamese);
+}
+
+#[test]
+fn session_runtime_config_switchers_reset_and_take_effect_immediately() {
+    let mut session = Session::new(SessionConfig::default());
+    let mut screen = String::new();
+
+    type_into_screen(&mut session, &mut screen, "hoaf");
+    assert_eq!(screen, "hòa");
+
+    session.set_tone_style(ToneStyle::New);
+    assert_eq!(session.display(), "");
+    screen.clear();
+    type_into_screen(&mut session, &mut screen, "hoaf");
+    assert_eq!(screen, "hoà");
+
+    session.set_input_method(InputMethodKind::Vni);
+    assert_eq!(session.display(), "");
+    screen.clear();
+    type_into_screen(&mut session, &mut screen, "tie61ng");
+    assert_eq!(screen, "tiếng");
+
+    assert_eq!(session.toggle_mode(), Some(InputMode::English));
+    assert_eq!(session.effective_mode(), InputMode::English);
 }

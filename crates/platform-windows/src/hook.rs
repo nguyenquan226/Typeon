@@ -1,22 +1,31 @@
-//! Low-level Win32 keyboard (`WH_KEYBOARD_LL`) and mouse (`WH_MOUSE_LL`) hook runtime.
+//! Low-level Win32 keyboard (`WH_KEYBOARD_LL`), mouse (`WH_MOUSE_LL`),
+//! and foreground-window (`EVENT_SYSTEM_FOREGROUND`) hook runtime.
 
 use core::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 
 use ime_core::{
-    InputMode, KeyState, Modifiers, Session, SessionConfig, SessionEvent, SessionKey, SessionOutput,
+    InputMode, KeyState, Modifiers, Session, SessionConfig, SessionEvent, SessionKey,
+    SessionOutput, WindowContext,
 };
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use ime_engine::{InputMethodKind, ToneStyle};
+use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+use windows::core::PWSTR;
 
 use crate::inject::send_edit;
 use crate::keymap::{is_self_injected, vk_to_session_key};
@@ -56,18 +65,24 @@ impl fmt::Display for HookError {
 
 impl std::error::Error for HookError {}
 
-struct HookGuard {
+/// RAII guard that keeps `WH_KEYBOARD_LL`, `WH_MOUSE_LL`, and `EVENT_SYSTEM_FOREGROUND`
+/// active until dropped.
+pub struct ActiveHooks {
     kb_hook: HHOOK,
     mouse_hook: HHOOK,
+    win_event_hook: HWINEVENTHOOK,
 }
 
-impl Drop for HookGuard {
+impl Drop for ActiveHooks {
     fn drop(&mut self) {
-        // SAFETY: Both hook handles were successfully returned by `SetWindowsHookExW`
-        // on this thread and have not yet been unhooked.
+        // SAFETY: All handles were returned by Win32 hook installation calls on this thread
+        // and have not yet been unhooked.
         unsafe {
             let _ = UnhookWindowsHookEx(self.kb_hook);
             let _ = UnhookWindowsHookEx(self.mouse_hook);
+            if !self.win_event_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.win_event_hook);
+            }
         }
         if let Ok(mut guard) = RUNTIME.lock() {
             *guard = None;
@@ -75,23 +90,34 @@ impl Drop for HookGuard {
     }
 }
 
-/// Low-level Windows keyboard and mouse hook runner.
+/// Low-level Windows keyboard, mouse, and focus hook runner.
 pub struct WindowsHook;
 
 impl WindowsHook {
-    /// Installs `WH_KEYBOARD_LL` and `WH_MOUSE_LL`, runs the Win32 message loop on the
-    /// current thread until `WM_QUIT`, and automatically unhooks on exit.
-    pub fn run(
+    /// Installs hooks and returns an RAII [`ActiveHooks`] guard without starting a message loop.
+    /// Useful when the caller (e.g. system tray) drives its own Win32 message loop on this thread.
+    pub fn install(
         config: SessionConfig,
         on_mode_changed: Option<ModeCallback>,
-    ) -> Result<(), HookError> {
+    ) -> Result<ActiveHooks, HookError> {
         {
             let mut guard = RUNTIME.lock().map_err(|_| HookError::AlreadyRunning)?;
             if guard.is_some() {
                 return Err(HookError::AlreadyRunning);
             }
+            let mut session = Session::new(config);
+            // Seed initial foreground window context if available.
+            // SAFETY: `GetForegroundWindow` is safe to call from any UI thread.
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.is_invalid() {
+                let process_name = process_name_for_hwnd(fg);
+                let _ = session.handle_event(SessionEvent::FocusChanged(WindowContext {
+                    process_name,
+                    is_password: false,
+                }));
+            }
             *guard = Some(HookRuntime {
-                session: Session::new(config),
+                session,
                 on_mode_changed,
             });
         }
@@ -125,10 +151,34 @@ impl WindowsHook {
                     HookError::MouseHookInstall(e.to_string())
                 })?;
 
-        let _guard = HookGuard {
+        // SAFETY: `win_event_proc` has the exact `WINEVENTPROC` ABI, runs out-of-context on this
+        // thread's message loop, and catches all panics.
+        let win_event_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+
+        Ok(ActiveHooks {
             kb_hook,
             mouse_hook,
-        };
+            win_event_hook,
+        })
+    }
+
+    /// Installs hooks, runs the Win32 message loop on the current thread until `WM_QUIT`,
+    /// and automatically unhooks on exit.
+    pub fn run(
+        config: SessionConfig,
+        on_mode_changed: Option<ModeCallback>,
+    ) -> Result<(), HookError> {
+        let _active = Self::install(config, on_mode_changed)?;
 
         let mut msg = MSG::default();
         // SAFETY: `msg` is a valid mutable `MSG` pointer; `GetMessageW` returns 0 on `WM_QUIT`
@@ -143,6 +193,103 @@ impl WindowsHook {
 
         Ok(())
     }
+}
+
+/// Returns `(effective_mode, input_method, tone_style)` of the active hook session, if running.
+#[must_use]
+pub fn active_state() -> Option<(InputMode, InputMethodKind, ToneStyle)> {
+    let guard = RUNTIME.lock().ok()?;
+    let runtime = guard.as_ref()?;
+    Some((
+        runtime.session.effective_mode(),
+        runtime.session.config().engine.input_method,
+        runtime.session.config().engine.tone_style,
+    ))
+}
+
+/// Toggles V/E mode on the active hook session and invokes `on_mode_changed` if mode changed.
+pub fn toggle_active_mode() -> Option<InputMode> {
+    let mut guard = RUNTIME.lock().ok()?;
+    let runtime = guard.as_mut()?;
+    let next = runtime.session.toggle_mode()?;
+    if let Some(cb) = runtime.on_mode_changed.as_mut() {
+        cb(next);
+    }
+    Some(next)
+}
+
+/// Switches the input method (Telex / VNI) on the active hook session.
+pub fn set_active_input_method(method: InputMethodKind) {
+    if let Ok(mut guard) = RUNTIME.lock()
+        && let Some(runtime) = guard.as_mut()
+    {
+        runtime.session.set_input_method(method);
+    }
+}
+
+/// Switches the tone placement style (Old / New) on the active hook session.
+pub fn set_active_tone_style(style: ToneStyle) {
+    if let Ok(mut guard) = RUNTIME.lock()
+        && let Some(runtime) = guard.as_mut()
+    {
+        runtime.session.set_tone_style(style);
+    }
+}
+
+/// Extracts the file name (e.g. `"notepad.exe"`) from a full Windows executable path.
+#[must_use]
+pub fn extract_exe_name(full_path: &str) -> String {
+    full_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn process_name_for_hwnd(hwnd: HWND) -> String {
+    let mut pid: u32 = 0;
+    // SAFETY: `pid` is a valid mutable `u32` pointer for `GetWindowThreadProcessId`.
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return String::new();
+    }
+
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` is read-only.
+    let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return String::new();
+    };
+
+    let mut buf = [0u16; 512];
+    let mut len = u32::try_from(buf.len()).unwrap_or(0);
+    // SAFETY: `buf` is a writable UTF-16 buffer of length `len`.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+    };
+
+    // SAFETY: `proc_handle` was opened by `OpenProcess` above.
+    unsafe {
+        let _ = CloseHandle(proc_handle);
+    }
+
+    if !ok {
+        return String::new();
+    }
+
+    let slice_len = usize::try_from(len).unwrap_or(0);
+    let full = buf
+        .get(..slice_len)
+        .map(String::from_utf16_lossy)
+        .unwrap_or_default();
+    extract_exe_name(&full)
 }
 
 fn is_vk_down(vk: i32) -> bool {
@@ -270,4 +417,37 @@ unsafe extern "system" fn mouse_proc(n_code: i32, w_param: WPARAM, l_param: LPAR
 
     // SAFETY: Always forward mouse events to `CallNextHookEx`.
     unsafe { CallNextHookEx(None, n_code, w_param, l_param) }
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if event != EVENT_SYSTEM_FOREGROUND || hwnd.is_invalid() {
+            return;
+        }
+        let process_name = process_name_for_hwnd(hwnd);
+        if let Ok(mut guard) = RUNTIME.try_lock()
+            && let Some(runtime) = guard.as_mut()
+        {
+            let response =
+                runtime
+                    .session
+                    .handle_event(SessionEvent::FocusChanged(WindowContext {
+                        process_name,
+                        is_password: false,
+                    }));
+            if let Some(new_mode) = response.mode_changed
+                && let Some(cb) = runtime.on_mode_changed.as_mut()
+            {
+                cb(new_mode);
+            }
+        }
+    }));
 }
