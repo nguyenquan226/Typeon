@@ -4,6 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+mod telex;
+mod unicode;
+
+pub use telex::Telex;
+
 /// Tone mark of a Vietnamese syllable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tone {
@@ -64,6 +69,29 @@ pub struct Syllable {
     pub tone: Tone,
 }
 
+/// Action produced by an [`InputMethod`] for a keystroke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Insert the character as a literal letter.
+    Letter(char),
+    /// Set or change the syllable's tone mark.
+    SetTone(Tone),
+    /// Add a circumflex mark (`â`, `ê`, `ô`).
+    Circumflex,
+    /// Add a horn mark (`ơ`, `ư`).
+    Horn,
+    /// Add a breve mark (`ă`).
+    Breve,
+    /// Add a stroke mark (`đ`).
+    Stroke,
+}
+
+/// Strategy trait translating a raw keystroke into an engine [`Action`].
+pub trait InputMethod {
+    /// Interprets `key` in the context of the `current` syllable.
+    fn interpret(&self, key: char, current: &Syllable) -> Action;
+}
+
 /// Key event fed into [`Engine::process`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyInput {
@@ -102,13 +130,12 @@ pub fn compute_edit(old: &str, new: &str) -> Edit {
     loop {
         match (old_chars.next(), new_chars.next()) {
             (Some(old_char), Some(new_char)) if old_char == new_char => common += 1,
-            (Some(_), Some(_)) => break,
             _ => break,
         }
     }
 
     Edit {
-        backspaces: old.chars().count() - common,
+        backspaces: old.chars().count().saturating_sub(common),
         insert: new.chars().skip(common).collect(),
     }
 }
@@ -154,15 +181,24 @@ impl Engine {
     pub fn process(&mut self, key: KeyInput) -> EngineResult {
         match key {
             KeyInput::Char(ch) => {
+                let old = self.display.clone();
                 self.raw.push(ch);
-                self.display.push(ch);
+                self.display = self.render_raw();
+
+                let mut unchanged = old.clone();
+                unchanged.push(ch);
+                if self.display == unchanged {
+                    EngineResult::PassThrough
+                } else {
+                    EngineResult::Replace(compute_edit(&old, &self.display))
+                }
             }
             KeyInput::Backspace => {
                 self.raw.pop();
-                self.display.pop();
+                self.display = self.render_raw();
+                EngineResult::PassThrough
             }
         }
-        EngineResult::PassThrough
     }
 
     /// Commits the current word on a word boundary and clears the buffer.
@@ -178,5 +214,12 @@ impl Engine {
     pub fn reset(&mut self) {
         self.raw.clear();
         self.display.clear();
+    }
+
+    fn render_raw(&self) -> String {
+        match self.config.input_method {
+            InputMethodKind::Telex => telex::render_telex(&self.raw),
+            InputMethodKind::Vni => self.raw.clone(),
+        }
     }
 }

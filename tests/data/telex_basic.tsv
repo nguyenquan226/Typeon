@@ -1,0 +1,44 @@
+# input	expected	method
+# Diacritics (circumflex, horn, breve, stroke)
+aa	â	telex
+ee	ê	telex
+oo	ô	telex
+ow	ơ	telex
+uw	ư	telex
+w	ư	telex
+W	Ư	telex
+aw	ă	telex
+dd	đ	telex
+DD	Đ	telex
+Dd	Đ	telex
+# Basic tones
+as	á	telex
+af	à	telex
+ar	ả	telex
+ax	ã	telex
+aj	ạ	telex
+# Tone replacement
+asf	à	telex
+ajr	ả	telex
+# Required M1.2 vectors and combinations
+tieengs	tiếng	telex
+Vieetj	Việt	telex
+dduowcj	được	telex
+ruowuj	rượu	telex
+TIEENGS	TIẾNG	telex
+tuoiw	tươi	telex
+nuowcs	nước	telex
+nguowif	người	telex
+thuwowng	thương	telex
+uow	ươ	telex
+duowngf	dường	telex
+cawn	căn	telex
+chawngs	chắng	telex
+ddeej	đệ	telex
+toois	tối	telex
+caanf	cần	telex
+hooj	hộ	telex
+sachs	sách	telex
+f	f	telex
+r	r	telex
+s	s	telex
