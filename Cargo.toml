@@ -16,6 +16,7 @@ publish = false
 
 [workspace.dependencies]
 ime-engine = { version = "0.0.0", path = "crates/engine" }
+ime-core = { version = "0.0.0", path = "crates/core" }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
