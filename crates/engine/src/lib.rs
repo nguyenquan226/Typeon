@@ -5,9 +5,12 @@
 #![forbid(unsafe_code)]
 
 mod telex;
+mod transform;
 mod unicode;
+mod vni;
 
 pub use telex::Telex;
+pub use vni::Vni;
 
 /// Tone mark of a Vietnamese syllable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -229,19 +232,17 @@ impl Engine {
 
     fn render_raw(&self) -> String {
         match self.config.input_method {
-            InputMethodKind::Telex => telex::render_telex(&self.raw, self.config.tone_style),
-            InputMethodKind::Vni => self.raw.clone(),
+            InputMethodKind::Telex => {
+                transform::render_raw(&self.raw, &Telex, self.config.tone_style)
+            }
+            InputMethodKind::Vni => transform::render_raw(&self.raw, &Vni, self.config.tone_style),
         }
     }
 
     fn backspace_raw(&self) -> String {
         match self.config.input_method {
-            InputMethodKind::Telex => telex::backspace_telex(&self.raw),
-            InputMethodKind::Vni => {
-                let mut next = self.raw.clone();
-                next.pop();
-                next
-            }
+            InputMethodKind::Telex => transform::backspace_raw(&self.raw, &Telex),
+            InputMethodKind::Vni => transform::backspace_raw(&self.raw, &Vni),
         }
     }
 }
