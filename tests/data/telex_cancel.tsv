@@ -1,0 +1,49 @@
+# input	expected	method
+# M1.5: Remove tone with 'z'
+asz	a	telex
+afz	a	telex
+arz	a	telex
+axz	a	telex
+ajz	a	telex
+ASZ	A	telex
+tieengsz	tiêng	telex
+dduowcjz	đươc	telex
+# 'z' with no active tone inserts literal 'z'
+az	az	telex
+zoo	zô	telex
+aszz	az	telex
+# Re-applying tone after 'z' still works
+aszs	á	telex
+# M1.6: Double-key cancellation for diacritics and stroke
+aaa	aa	telex
+eee	ee	telex
+ooo	oo	telex
+AAA	AA	telex
+ddd	dd	telex
+DDD	DD	telex
+aww	aw	telex
+oww	ow	telex
+uww	uw	telex
+ww	w	telex
+WW	W	telex
+uoww	uow	telex
+# Further repetitions stay locked for the cancelled transform
+aaaa	aaa	telex
+dddd	ddd	telex
+www	ww	telex
+awww	aww	telex
+# M1.6: Double-key cancellation for tones
+ass	as	telex
+aff	af	telex
+arr	ar	telex
+axx	ax	telex
+ajj	aj	telex
+ASS	AS	telex
+asss	ass	telex
+# Per-transform locking: other transforms still work
+xooong	xoong	telex
+sooocs	soóc	telex
+booonf	boòn	telex
+dddo	ddo	telex
+dddoo	ddô	telex
+dddoos	ddố	telex

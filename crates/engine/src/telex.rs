@@ -16,6 +16,7 @@ impl InputMethod for Telex {
             'r' if !current.nucleus.is_empty() => Action::SetTone(Tone::Hook),
             'x' if !current.nucleus.is_empty() => Action::SetTone(Tone::Tilde),
             'j' if !current.nucleus.is_empty() => Action::SetTone(Tone::Dot),
+            'z' if current.tone != Tone::Level => Action::SetTone(Tone::Level),
             'a' if nucleus_has_base(&current.nucleus, VowelBase::A) => Action::Circumflex,
             'e' if nucleus_has_base(&current.nucleus, VowelBase::E) => Action::Circumflex,
             'o' if nucleus_has_base(&current.nucleus, VowelBase::O) => Action::Circumflex,
@@ -26,7 +27,13 @@ impl InputMethod for Telex {
             }
             'w' if nucleus_has_base(&current.nucleus, VowelBase::A) => Action::Breve,
             'w' => Action::Horn,
-            'd' if current.onset.chars().any(|c| matches!(c, 'd' | 'D')) => Action::Stroke,
+            'd' if current
+                .onset
+                .chars()
+                .any(|c| matches!(c, 'd' | 'D' | 'đ' | 'Đ')) =>
+            {
+                Action::Stroke
+            }
             _ => Action::Letter(key),
         }
     }
@@ -42,6 +49,7 @@ struct LetterCell {
     is_upper: bool,
     diacritic: Diacritic,
     stroked: bool,
+    from_standalone_w: bool,
 }
 
 impl LetterCell {
@@ -51,6 +59,7 @@ impl LetterCell {
             is_upper: ch.is_uppercase(),
             diacritic: Diacritic::None,
             stroked: false,
+            from_standalone_w: false,
         }
     }
 
@@ -69,6 +78,18 @@ impl LetterCell {
             self.base
         }
     }
+}
+
+/// Per-transform locks activated when a user repeats a transform key to cancel it.
+/// Locking one transform category keeps the other categories working for the rest of the word
+/// (e.g. `sooocs` -> `soóc`).
+#[derive(Debug, Clone, Copy, Default)]
+struct TransformLocks {
+    tone: bool,
+    circumflex: bool,
+    horn: bool,
+    breve: bool,
+    stroke: bool,
 }
 
 /// Returns the index where the vowel nucleus starts, folding `u` in `qu` and `i` in `gi`
@@ -142,16 +163,30 @@ pub(crate) fn render_telex(raw: &str, tone_style: ToneStyle) -> String {
     let telex = Telex;
     let mut cells: Vec<LetterCell> = Vec::new();
     let mut tone = Tone::Level;
+    let mut locks = TransformLocks::default();
 
     for key in raw.chars() {
         let current = build_syllable(&cells, tone);
         match telex.interpret(key, &current) {
             Action::Letter(ch) => cells.push(LetterCell::from_char(ch)),
-            Action::SetTone(new_tone) => tone = new_tone,
-            Action::Stroke => apply_stroke(&mut cells),
-            Action::Circumflex => apply_circumflex(&mut cells, key.to_ascii_lowercase()),
-            Action::Breve => apply_breve(&mut cells),
-            Action::Horn => apply_horn(&mut cells, key.is_uppercase()),
+            Action::SetTone(Tone::Level) => {
+                tone = Tone::Level;
+            }
+            Action::SetTone(new_tone) => {
+                if locks.tone {
+                    cells.push(LetterCell::from_char(key));
+                } else if tone == new_tone {
+                    tone = Tone::Level;
+                    cells.push(LetterCell::from_char(key));
+                    locks.tone = true;
+                } else {
+                    tone = new_tone;
+                }
+            }
+            Action::Stroke => apply_stroke(&mut cells, key, &mut locks),
+            Action::Circumflex => apply_circumflex(&mut cells, key, &mut locks),
+            Action::Breve => apply_breve(&mut cells, key, &mut locks),
+            Action::Horn => apply_horn(&mut cells, key, &mut locks),
         }
     }
 
@@ -175,38 +210,93 @@ pub(crate) fn render_telex(raw: &str, tone_style: ToneStyle) -> String {
     out
 }
 
-fn apply_stroke(cells: &mut [LetterCell]) {
+fn apply_stroke(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLocks) {
+    if locks.stroke {
+        cells.push(LetterCell::from_char(key));
+        return;
+    }
+
     let first_vowel = cells
         .iter()
         .position(|c| c.vowel().is_some())
         .unwrap_or(cells.len());
+
+    let mut cancelled = false;
     for cell in cells.iter_mut().take(first_vowel) {
         if cell.base == 'd' {
-            cell.stroked = true;
+            if cell.stroked {
+                cell.stroked = false;
+                cancelled = true;
+            } else {
+                cell.stroked = true;
+            }
             break;
         }
     }
+
+    if cancelled {
+        cells.push(LetterCell::from_char(key));
+        locks.stroke = true;
+    }
 }
 
-fn apply_circumflex(cells: &mut [LetterCell], target: char) {
+fn apply_circumflex(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLocks) {
+    if locks.circumflex {
+        cells.push(LetterCell::from_char(key));
+        return;
+    }
+
+    let target = key.to_ascii_lowercase();
+    let mut cancelled = false;
     for cell in cells.iter_mut().rev() {
         if cell.base == target {
-            cell.diacritic = Diacritic::Circumflex;
+            if cell.diacritic == Diacritic::Circumflex {
+                cell.diacritic = Diacritic::None;
+                cancelled = true;
+            } else {
+                cell.diacritic = Diacritic::Circumflex;
+            }
             break;
         }
     }
+
+    if cancelled {
+        cells.push(LetterCell::from_char(key));
+        locks.circumflex = true;
+    }
 }
 
-fn apply_breve(cells: &mut [LetterCell]) {
+fn apply_breve(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLocks) {
+    if locks.breve {
+        cells.push(LetterCell::from_char(key));
+        return;
+    }
+
+    let mut cancelled = false;
     for cell in cells.iter_mut().rev() {
         if cell.base == 'a' {
-            cell.diacritic = Diacritic::Breve;
+            if cell.diacritic == Diacritic::Breve {
+                cell.diacritic = Diacritic::None;
+                cancelled = true;
+            } else {
+                cell.diacritic = Diacritic::Breve;
+            }
             break;
         }
     }
+
+    if cancelled {
+        cells.push(LetterCell::from_char(key));
+        locks.breve = true;
+    }
 }
 
-fn apply_horn(cells: &mut Vec<LetterCell>, is_upper: bool) {
+fn apply_horn(cells: &mut Vec<LetterCell>, key: char, locks: &mut TransformLocks) {
+    if locks.horn {
+        cells.push(LetterCell::from_char(key));
+        return;
+    }
+
     // Check for an adjacent `u` + `o` vowel pair first (`uo` + horn -> `ươ`).
     let mut pair_start = None;
     for (idx, pair) in cells.windows(2).enumerate() {
@@ -219,29 +309,80 @@ fn apply_horn(cells: &mut Vec<LetterCell>, is_upper: bool) {
     }
 
     if let Some(idx) = pair_start {
-        if let Some(u_cell) = cells.get_mut(idx) {
-            u_cell.diacritic = Diacritic::Horn;
-        }
-        if let Some(o_cell) = cells.get_mut(idx + 1) {
-            o_cell.diacritic = Diacritic::Horn;
+        let both_horned = cells
+            .get(idx)
+            .is_some_and(|c| c.diacritic == Diacritic::Horn)
+            && cells
+                .get(idx + 1)
+                .is_some_and(|c| c.diacritic == Diacritic::Horn);
+
+        if both_horned {
+            if let Some(u_cell) = cells.get_mut(idx) {
+                u_cell.diacritic = Diacritic::None;
+                u_cell.from_standalone_w = false;
+            }
+            if let Some(o_cell) = cells.get_mut(idx + 1) {
+                o_cell.diacritic = Diacritic::None;
+            }
+            cells.push(LetterCell::from_char(key));
+            locks.horn = true;
+        } else {
+            if let Some(u_cell) = cells.get_mut(idx) {
+                u_cell.diacritic = Diacritic::Horn;
+            }
+            if let Some(o_cell) = cells.get_mut(idx + 1) {
+                o_cell.diacritic = Diacritic::Horn;
+            }
         }
         return;
     }
 
-    // Otherwise apply horn to the last `o` or `u`.
-    for cell in cells.iter_mut().rev() {
-        if matches!(cell.vowel(), Some(VowelBase::O | VowelBase::U)) {
+    // Otherwise check the last `o` or `u`.
+    let target_idx = cells
+        .iter()
+        .rposition(|c| matches!(c.vowel(), Some(VowelBase::O | VowelBase::U)));
+
+    if let Some(idx) = target_idx {
+        let (already_horned, standalone_w, orig_upper) = cells
+            .get(idx)
+            .map(|c| {
+                (
+                    c.diacritic == Diacritic::Horn,
+                    c.from_standalone_w,
+                    c.is_upper,
+                )
+            })
+            .unwrap_or((false, false, false));
+
+        if already_horned {
+            if standalone_w {
+                // `ww` -> `w` (or `WW` -> `W`), preserving the first `w`'s case.
+                if let Some(cell) = cells.get_mut(idx) {
+                    cell.base = 'w';
+                    cell.is_upper = orig_upper;
+                    cell.diacritic = Diacritic::None;
+                    cell.from_standalone_w = false;
+                }
+            } else {
+                if let Some(cell) = cells.get_mut(idx) {
+                    cell.diacritic = Diacritic::None;
+                }
+                cells.push(LetterCell::from_char(key));
+            }
+            locks.horn = true;
+        } else if let Some(cell) = cells.get_mut(idx) {
             cell.diacritic = Diacritic::Horn;
-            return;
         }
+        return;
     }
 
     // Standalone `w` / `W` -> `ư` / `Ư`.
     cells.push(LetterCell {
         base: 'u',
-        is_upper,
+        is_upper: key.is_uppercase(),
         diacritic: Diacritic::Horn,
         stroked: false,
+        from_standalone_w: true,
     });
 }
 
