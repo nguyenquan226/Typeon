@@ -111,12 +111,28 @@ mod win32 {
     const CMD_METHOD_VNI: usize = 1003;
     const CMD_TONE_OLD: usize = 1004;
     const CMD_TONE_NEW: usize = 1005;
+    const CMD_TOGGLE_AUTOSTART: usize = 1006;
     const CMD_EXIT: usize = 1099;
+
+    /// Snapshot of user-changeable preferences controlled from the tray menu.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct TrayPreferences {
+        /// Active input method (Telex or VNI).
+        pub input_method: InputMethodKind,
+        /// Active tone placement style (Old or New).
+        pub tone_style: ToneStyle,
+        /// Whether autostart on Windows login is enabled.
+        pub autostart: bool,
+    }
+
+    type PrefsCallback = Box<dyn FnMut(TrayPreferences) + Send>;
 
     struct TrayState {
         hwnd_raw: isize,
         icon_v: isize,
         icon_e: isize,
+        autostart: bool,
+        on_prefs_changed: Option<PrefsCallback>,
     }
 
     static TRAY_STATE: Mutex<Option<TrayState>> = Mutex::new(None);
@@ -240,6 +256,11 @@ mod win32 {
             InputMethodKind::Telex,
             ToneStyle::Old,
         ));
+        let autostart = TRAY_STATE
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.autostart))
+            .unwrap_or(false);
 
         // SAFETY: Win32 popup menu creation and population on the UI thread.
         unsafe {
@@ -291,6 +312,19 @@ mod win32 {
                 w!("New tone style (hoà, thuý)"),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            let autostart_flag = if autostart {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
+            let _ = AppendMenuW(
+                menu,
+                autostart_flag,
+                CMD_TOGGLE_AUTOSTART,
+                w!("Start with Windows"),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Exit Typeon"));
 
             let mut pt = POINT::default();
@@ -306,6 +340,24 @@ mod win32 {
                 None,
             );
             let _ = DestroyMenu(menu);
+        }
+    }
+
+    fn notify_prefs_changed() {
+        let Some((_, input_method, tone_style)) = active_state() else {
+            return;
+        };
+        if let Ok(mut guard) = TRAY_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            let prefs = TrayPreferences {
+                input_method,
+                tone_style,
+                autostart: state.autostart,
+            };
+            if let Some(cb) = state.on_prefs_changed.as_mut() {
+                cb(prefs);
+            }
         }
     }
 
@@ -342,10 +394,30 @@ mod win32 {
                     CMD_TOGGLE_MODE => {
                         let _ = toggle_active_mode();
                     }
-                    CMD_METHOD_TELEX => set_active_input_method(InputMethodKind::Telex),
-                    CMD_METHOD_VNI => set_active_input_method(InputMethodKind::Vni),
-                    CMD_TONE_OLD => set_active_tone_style(ToneStyle::Old),
-                    CMD_TONE_NEW => set_active_tone_style(ToneStyle::New),
+                    CMD_METHOD_TELEX => {
+                        set_active_input_method(InputMethodKind::Telex);
+                        notify_prefs_changed();
+                    }
+                    CMD_METHOD_VNI => {
+                        set_active_input_method(InputMethodKind::Vni);
+                        notify_prefs_changed();
+                    }
+                    CMD_TONE_OLD => {
+                        set_active_tone_style(ToneStyle::Old);
+                        notify_prefs_changed();
+                    }
+                    CMD_TONE_NEW => {
+                        set_active_tone_style(ToneStyle::New);
+                        notify_prefs_changed();
+                    }
+                    CMD_TOGGLE_AUTOSTART => {
+                        if let Ok(mut guard) = TRAY_STATE.lock()
+                            && let Some(state) = guard.as_mut()
+                        {
+                            state.autostart = !state.autostart;
+                        }
+                        notify_prefs_changed();
+                    }
                     CMD_EXIT => {
                         // SAFETY: Signals the UI thread message loop to exit cleanly.
                         unsafe { PostQuitMessage(0) };
@@ -395,7 +467,11 @@ mod win32 {
 
     /// Runs the full Windows tray application: acquires the single-instance mutex, creates the
     /// V/E system tray icon & menu, installs keyboard/mouse/focus hooks, and pumps the Win32 loop.
-    pub fn run_tray_app(config: SessionConfig) -> Result<(), TrayAppError> {
+    pub fn run_tray_app(
+        config: SessionConfig,
+        initial_autostart: bool,
+        on_prefs_changed: Option<PrefsCallback>,
+    ) -> Result<(), TrayAppError> {
         let _instance = SingleInstanceGuard::acquire(DEFAULT_MUTEX_NAME)
             .map_err(TrayAppError::SingleInstance)?;
 
@@ -448,6 +524,8 @@ mod win32 {
                 hwnd_raw,
                 icon_v: icon_v.0 as isize,
                 icon_e: icon_e.0 as isize,
+                autostart: initial_autostart,
+                on_prefs_changed,
             });
         }
 
@@ -489,4 +567,4 @@ mod win32 {
 }
 
 #[cfg(windows)]
-pub use win32::{TrayAppError, run_tray_app};
+pub use win32::{TrayAppError, TrayPreferences, run_tray_app};
