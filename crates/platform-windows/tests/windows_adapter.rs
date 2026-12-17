@@ -7,9 +7,12 @@ use ime_core::{
 };
 use ime_engine::Edit;
 use ime_platform_windows::inject::{
-    InjectEvent, build_clipboard_paste_events, build_edit_events, build_edit_events_with_strategy,
+    InjectEvent, build_bypass_restore_events, build_clipboard_paste_events, build_edit_events,
+    build_edit_events_with_strategy,
 };
-use ime_platform_windows::keymap::{INJECTED_EXTRA_INFO, is_self_injected, vk_to_session_key};
+use ime_platform_windows::keymap::{
+    INJECTED_EXTRA_INFO, VK_OEM_3, is_self_injected, is_word_bypass_hotkey, vk_to_session_key,
+};
 use ime_platform_windows::password::{ES_PASSWORD_STYLE, style_has_password_flag};
 
 #[test]
@@ -148,6 +151,8 @@ fn simulated_vk_stream_types_tieng_viet_through_session_and_injector() {
                         | InjectEvent::LeftUp
                         | InjectEvent::CtrlDown
                         | InjectEvent::CtrlUp
+                        | InjectEvent::AltLeftUp
+                        | InjectEvent::AltRightUp
                         | InjectEvent::KeyVDown
                         | InjectEvent::KeyVUp
                         | InjectEvent::UnicodeUp(_) => {}
@@ -227,4 +232,192 @@ fn password_style_flag_helper_detects_es_password() {
     assert!(style_has_password_flag(0x5001_0000 | ES_PASSWORD_STYLE));
     assert!(!style_has_password_flag(0x5001_0000));
     assert!(!style_has_password_flag(0));
+}
+
+#[test]
+fn word_bypass_hotkey_matches_alt_backtick_only() {
+    let alt_only = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    assert!(is_word_bypass_hotkey(VK_OEM_3, KeyState::Down, alt_only));
+    assert!(!is_word_bypass_hotkey(VK_OEM_3, KeyState::Up, alt_only));
+    assert!(!is_word_bypass_hotkey(
+        VK_OEM_3,
+        KeyState::Down,
+        Modifiers::default()
+    ));
+    assert!(!is_word_bypass_hotkey(
+        VK_OEM_3,
+        KeyState::Down,
+        Modifiers {
+            alt: true,
+            ctrl: true,
+            ..Modifiers::default()
+        }
+    ));
+    assert!(!is_word_bypass_hotkey(
+        VK_OEM_3,
+        KeyState::Down,
+        Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::default()
+        }
+    ));
+    assert!(!is_word_bypass_hotkey(
+        VK_OEM_3,
+        KeyState::Down,
+        Modifiers {
+            alt: true,
+            win: true,
+            ..Modifiers::default()
+        }
+    ));
+    // Alt+Z is a toggle hotkey, not word bypass.
+    assert!(!is_word_bypass_hotkey(0x5A, KeyState::Down, alt_only));
+}
+
+#[test]
+fn build_bypass_restore_events_masks_alt_and_releases_before_edit() {
+    // Pre-word bypass (no edit yet) still masks and releases Alt so releasing Alt
+    // does not focus the target window's menu bar.
+    let pre_word = build_bypass_restore_events(None, OutputStrategy::Backspace);
+    assert_eq!(
+        pre_word,
+        vec![
+            InjectEvent::CtrlDown,
+            InjectEvent::CtrlUp,
+            InjectEvent::AltLeftUp,
+            InjectEvent::AltRightUp,
+        ]
+    );
+
+    // Mid-word restore emits the Alt mask/release prefix BEFORE any Backspace events
+    // so target controls never see Alt+Backspace (Undo).
+    let edit = Edit {
+        backspaces: 1,
+        insert: "ee".to_string(),
+    };
+    let mid_word = build_bypass_restore_events(Some(&edit), OutputStrategy::Backspace);
+    assert_eq!(
+        mid_word,
+        vec![
+            InjectEvent::CtrlDown,
+            InjectEvent::CtrlUp,
+            InjectEvent::AltLeftUp,
+            InjectEvent::AltRightUp,
+            InjectEvent::BackspaceDown,
+            InjectEvent::BackspaceUp,
+            InjectEvent::UnicodeDown(u16::from(b'e')),
+            InjectEvent::UnicodeUp(u16::from(b'e')),
+            InjectEvent::UnicodeDown(u16::from(b'e')),
+            InjectEvent::UnicodeUp(u16::from(b'e')),
+        ]
+    );
+}
+
+#[test]
+fn simulated_vk_stream_supports_alt_backtick_mid_word_and_pre_word_bypass() {
+    let mut session = Session::new(SessionConfig::default());
+    let mut screen = String::new();
+
+    let apply_events = |screen: &mut String, events: Vec<InjectEvent>| {
+        for ev in events {
+            match ev {
+                InjectEvent::BackspaceDown => {
+                    screen.pop();
+                }
+                InjectEvent::UnicodeDown(u) => {
+                    if let Some(ch) = char::from_u32(u32::from(u)) {
+                        screen.push(ch);
+                    }
+                }
+                InjectEvent::BackspaceUp
+                | InjectEvent::EnterDown
+                | InjectEvent::EnterUp
+                | InjectEvent::ShiftDown
+                | InjectEvent::ShiftUp
+                | InjectEvent::LeftDown
+                | InjectEvent::LeftUp
+                | InjectEvent::CtrlDown
+                | InjectEvent::CtrlUp
+                | InjectEvent::AltLeftUp
+                | InjectEvent::AltRightUp
+                | InjectEvent::KeyVDown
+                | InjectEvent::KeyVUp
+                | InjectEvent::UnicodeUp(_) => {}
+            }
+        }
+    };
+
+    let feed_vk = |session: &mut Session, screen: &mut String, vk: u32, modifiers: Modifiers| {
+        if is_word_bypass_hotkey(vk, KeyState::Down, modifiers)
+            && session.effective_mode() == ime_core::InputMode::Vietnamese
+        {
+            let edit = session.bypass_current_word();
+            let strategy = session.effective_output_strategy();
+            apply_events(screen, build_bypass_restore_events(edit.as_ref(), strategy));
+            return;
+        }
+        let key = vk_to_session_key(vk, modifiers.shift, false);
+        let resp = session.handle_event(SessionEvent::Key {
+            key,
+            state: KeyState::Down,
+            modifiers,
+        });
+        match resp.output {
+            SessionOutput::PassThrough => {
+                if let SessionKey::Char(ch) = key {
+                    screen.push(ch);
+                }
+            }
+            SessionOutput::Replace(edit) => {
+                apply_events(screen, build_edit_events(&edit, None));
+            }
+            SessionOutput::CommitAndPass { edit } => {
+                let trailing = match key {
+                    SessionKey::Char(ch) => Some(ch),
+                    _ => None,
+                };
+                apply_events(screen, build_edit_events(&edit, trailing));
+            }
+            SessionOutput::Consume => {}
+        }
+    };
+
+    let none = Modifiers::default();
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+
+    // Mid-word bypass: "tiee" -> "tiê", then Alt+` restores "tiee", then "ngs " -> "tieengs ".
+    for &vk in &[0x54u32, 0x49, 0x45, 0x45] {
+        feed_vk(&mut session, &mut screen, vk, none);
+    }
+    assert_eq!(screen, "tiê");
+
+    feed_vk(&mut session, &mut screen, VK_OEM_3, alt);
+    assert_eq!(screen, "tiee");
+    assert!(session.is_word_bypassed());
+
+    for &vk in &[0x4Eu32, 0x47, 0x53, 0x20] {
+        feed_vk(&mut session, &mut screen, vk, none);
+    }
+    assert_eq!(screen, "tieengs ");
+    assert!(!session.is_word_bypassed());
+
+    // Pre-word bypass: Alt+` before typing "vieetj " keeps it untransformed.
+    feed_vk(&mut session, &mut screen, VK_OEM_3, alt);
+    for &vk in &[0x56u32, 0x49, 0x45, 0x45, 0x54, 0x4A, 0x20] {
+        feed_vk(&mut session, &mut screen, vk, none);
+    }
+    assert_eq!(screen, "tieengs vieetj ");
+
+    // Next word resumes normal Vietnamese transformation.
+    for &vk in &[0x56u32, 0x49, 0x45, 0x45, 0x54, 0x4A] {
+        feed_vk(&mut session, &mut screen, vk, none);
+    }
+    assert_eq!(screen, "tieengs vieetj việt");
 }

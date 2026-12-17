@@ -30,6 +30,11 @@ cargo build --release -p ime-app
 .\target\release\typeon.exe
 ```
 
+## Hotkeys
+
+- `Ctrl+Shift` (default) or `Alt+Z` (configurable in `config.toml`): toggle between Vietnamese and English mode for the current application.
+- `` Alt+` `` (in Vietnamese mode): temporarily bypass Vietnamese transformation for the current word (`FR-16`) — restores already-transformed characters to raw keystrokes and passes through until the next word boundary.
+
 ## Configuration files
 
 Stored in `%APPDATA%\Typeon\` by default, or next to `typeon.exe` in **portable mode** (when `config.toml` or `portable.flag` exists beside the executable):

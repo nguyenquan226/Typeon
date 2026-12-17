@@ -28,6 +28,10 @@ pub enum InjectEvent {
     CtrlDown,
     /// Virtual Control key up.
     CtrlUp,
+    /// Virtual left Alt key up, releasing logical Alt state.
+    AltLeftUp,
+    /// Virtual right Alt key up, releasing logical Alt state.
+    AltRightUp,
     /// Virtual `V` key down (used for clipboard paste `Ctrl+V`).
     KeyVDown,
     /// Virtual `V` key up.
@@ -63,6 +67,27 @@ pub fn build_edit_events_with_strategy(
     append_text_events(&mut events, &edit.insert);
     if let Some(ch) = trailing_char {
         append_char_events(&mut events, ch);
+    }
+    events
+}
+
+/// Builds the Alt-mask/release prefix followed by an optional restore [`Edit`] for `FR-16`
+/// (`Alt+\`` single-word bypass). Emitting `CtrlDown/CtrlUp` prevents Windows from focusing
+/// the target window's menu bar when `Alt` is released, and releasing `Alt` before any
+/// Backspace/Left events avoids triggering `Alt+Backspace` (Undo) or `Alt+Left` (Back).
+#[must_use]
+pub fn build_bypass_restore_events(
+    edit: Option<&Edit>,
+    strategy: OutputStrategy,
+) -> Vec<InjectEvent> {
+    let mut events = vec![
+        InjectEvent::CtrlDown,
+        InjectEvent::CtrlUp,
+        InjectEvent::AltLeftUp,
+        InjectEvent::AltRightUp,
+    ];
+    if let Some(edit) = edit {
+        events.extend(build_edit_events_with_strategy(edit, None, strategy));
     }
     events
 }
@@ -169,11 +194,14 @@ mod win32 {
     use windows::Win32::System::Ole::CF_UNICODETEXT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_LEFT, VK_RETURN,
-        VK_SHIFT, VK_V,
+        KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_LEFT, VK_LMENU,
+        VK_RETURN, VK_RMENU, VK_SHIFT, VK_V,
     };
 
-    use super::{InjectEvent, build_clipboard_paste_events, build_edit_events_with_strategy};
+    use super::{
+        InjectEvent, build_bypass_restore_events, build_clipboard_paste_events,
+        build_edit_events_with_strategy,
+    };
     use crate::keymap::INJECTED_EXTRA_INFO;
 
     fn make_key_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -209,6 +237,8 @@ mod win32 {
                 InjectEvent::LeftUp => make_key_input(VK_LEFT, 0, KEYEVENTF_KEYUP),
                 InjectEvent::CtrlDown => make_key_input(VK_CONTROL, 0, KEYBD_EVENT_FLAGS(0)),
                 InjectEvent::CtrlUp => make_key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP),
+                InjectEvent::AltLeftUp => make_key_input(VK_LMENU, 0, KEYEVENTF_KEYUP),
+                InjectEvent::AltRightUp => make_key_input(VK_RMENU, 0, KEYEVENTF_KEYUP),
                 InjectEvent::KeyVDown => make_key_input(VK_V, 0, KEYBD_EVENT_FLAGS(0)),
                 InjectEvent::KeyVUp => make_key_input(VK_V, 0, KEYEVENTF_KEYUP),
                 InjectEvent::UnicodeDown(unit) => {
@@ -237,6 +267,12 @@ mod win32 {
     /// Sends the given [`Edit`] using the default [`OutputStrategy::Backspace`].
     pub fn send_edit(edit: &Edit, trailing_char: Option<char>) -> Result<(), u32> {
         send_edit_with_strategy(edit, trailing_char, OutputStrategy::Backspace)
+    }
+
+    /// Sends the Alt-mask/release prefix and optional word-restore [`Edit`] for `FR-16`.
+    pub fn send_bypass_restore(edit: Option<&Edit>, strategy: OutputStrategy) -> Result<(), u32> {
+        let events = build_bypass_restore_events(edit, strategy);
+        send_events(events)
     }
 
     /// Sends the given [`Edit`] using `strategy`, automatically switching to clipboard paste
@@ -367,4 +403,4 @@ mod win32 {
 }
 
 #[cfg(windows)]
-pub use win32::{send_edit, send_edit_with_strategy};
+pub use win32::{send_bypass_restore, send_edit, send_edit_with_strategy};
