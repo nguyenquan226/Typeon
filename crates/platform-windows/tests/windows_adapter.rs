@@ -2,11 +2,15 @@
 //! UTF-16 `SendInput` batch generation, and end-to-end simulated Windows keystroke flow.
 
 use ime_core::{
-    KeyState, Modifiers, Session, SessionConfig, SessionEvent, SessionKey, SessionOutput,
+    KeyState, Modifiers, OutputStrategy, Session, SessionConfig, SessionEvent, SessionKey,
+    SessionOutput,
 };
 use ime_engine::Edit;
-use ime_platform_windows::inject::{InjectEvent, build_edit_events};
+use ime_platform_windows::inject::{
+    InjectEvent, build_clipboard_paste_events, build_edit_events, build_edit_events_with_strategy,
+};
 use ime_platform_windows::keymap::{INJECTED_EXTRA_INFO, is_self_injected, vk_to_session_key};
+use ime_platform_windows::password::{ES_PASSWORD_STYLE, style_has_password_flag};
 
 #[test]
 fn self_injected_extra_info_tag_is_detected() {
@@ -138,6 +142,14 @@ fn simulated_vk_stream_types_tieng_viet_through_session_and_injector() {
                         InjectEvent::BackspaceUp
                         | InjectEvent::EnterDown
                         | InjectEvent::EnterUp
+                        | InjectEvent::ShiftDown
+                        | InjectEvent::ShiftUp
+                        | InjectEvent::LeftDown
+                        | InjectEvent::LeftUp
+                        | InjectEvent::CtrlDown
+                        | InjectEvent::CtrlUp
+                        | InjectEvent::KeyVDown
+                        | InjectEvent::KeyVUp
                         | InjectEvent::UnicodeUp(_) => {}
                     }
                 }
@@ -147,4 +159,72 @@ fn simulated_vk_stream_types_tieng_viet_through_session_and_injector() {
     }
 
     assert_eq!(screen, "tiếng");
+}
+
+#[test]
+fn output_strategies_autocomplete_fix_shift_left_and_clipboard_paste() {
+    let edit = Edit {
+        backspaces: 2,
+        insert: "óa".to_string(),
+    };
+
+    // AutocompleteFix inserts a space sentinel first, then deletes backspaces + 1 = 3 chars.
+    let auto = build_edit_events_with_strategy(&edit, None, OutputStrategy::AutocompleteFix);
+    assert_eq!(
+        auto.get(0..8),
+        Some(
+            &[
+                InjectEvent::UnicodeDown(u16::from(b' ')),
+                InjectEvent::UnicodeUp(u16::from(b' ')),
+                InjectEvent::BackspaceDown,
+                InjectEvent::BackspaceUp,
+                InjectEvent::BackspaceDown,
+                InjectEvent::BackspaceUp,
+                InjectEvent::BackspaceDown,
+                InjectEvent::BackspaceUp,
+            ][..]
+        )
+    );
+
+    // ShiftLeft selects 2 chars with Shift+Left, releases Shift, then types "óa".
+    let shift_left = build_edit_events_with_strategy(&edit, None, OutputStrategy::ShiftLeft);
+    assert_eq!(
+        shift_left.get(0..6),
+        Some(
+            &[
+                InjectEvent::ShiftDown,
+                InjectEvent::LeftDown,
+                InjectEvent::LeftUp,
+                InjectEvent::LeftDown,
+                InjectEvent::LeftUp,
+                InjectEvent::ShiftUp,
+            ][..]
+        )
+    );
+
+    // Clipboard paste emits delete prefix, Ctrl+V, and optional trailing space.
+    let paste = build_clipboard_paste_events(2, Some(' '), OutputStrategy::Backspace);
+    assert_eq!(
+        paste,
+        vec![
+            InjectEvent::BackspaceDown,
+            InjectEvent::BackspaceUp,
+            InjectEvent::BackspaceDown,
+            InjectEvent::BackspaceUp,
+            InjectEvent::CtrlDown,
+            InjectEvent::KeyVDown,
+            InjectEvent::KeyVUp,
+            InjectEvent::CtrlUp,
+            InjectEvent::UnicodeDown(u16::from(b' ')),
+            InjectEvent::UnicodeUp(u16::from(b' ')),
+        ]
+    );
+}
+
+#[test]
+fn password_style_flag_helper_detects_es_password() {
+    assert!(style_has_password_flag(ES_PASSWORD_STYLE));
+    assert!(style_has_password_flag(0x5001_0000 | ES_PASSWORD_STYLE));
+    assert!(!style_has_password_flag(0x5001_0000));
+    assert!(!style_has_password_flag(0));
 }

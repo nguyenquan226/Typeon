@@ -73,6 +73,7 @@ pub fn build_badge_bgra(is_vietnamese: bool) -> [u8; BADGE_SIZE * BADGE_SIZE * 4
 mod win32 {
     use core::fmt;
     use core::mem::size_of;
+    use std::collections::HashMap;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Mutex;
 
@@ -103,7 +104,8 @@ mod win32 {
     use super::{BADGE_SIZE, build_badge_bgra};
     use crate::hook::{
         HookError, WindowsHook, active_state, reinstall_active_hooks, set_active_input_method,
-        set_active_spell_check, set_active_tone_style, toggle_active_mode,
+        set_active_spell_check, set_active_tone_style, snapshot_remembered_modes,
+        toggle_active_mode,
     };
     use crate::single_instance::{DEFAULT_MUTEX_NAME, SingleInstanceError, SingleInstanceGuard};
 
@@ -553,11 +555,15 @@ mod win32 {
 
     /// Runs the full Windows tray application: acquires the single-instance mutex, creates the
     /// V/E system tray icon & menu, installs keyboard/mouse/focus hooks, and pumps the Win32 loop.
+    ///
+    /// Returns the final map of remembered per-application V/E modes on clean exit so the caller
+    /// can persist `state.toml`.
     pub fn run_tray_app(
         config: SessionConfig,
+        remembered_modes: HashMap<String, InputMode>,
         initial_autostart: bool,
         on_prefs_changed: Option<PrefsCallback>,
-    ) -> Result<(), TrayAppError> {
+    ) -> Result<HashMap<String, InputMode>, TrayAppError> {
         let _instance = SingleInstanceGuard::acquire(DEFAULT_MUTEX_NAME)
             .map_err(TrayAppError::SingleInstance)?;
 
@@ -651,8 +657,13 @@ mod win32 {
             }
         });
 
-        let _hooks = WindowsHook::install(config, Some(on_mode_changed), Some(on_reinstall_needed))
-            .map_err(TrayAppError::Hook)?;
+        let _hooks = WindowsHook::install(
+            config,
+            remembered_modes,
+            Some(on_mode_changed),
+            Some(on_reinstall_needed),
+        )
+        .map_err(TrayAppError::Hook)?;
 
         let mut msg = MSG::default();
         // SAFETY: Standard Win32 message loop; exits cleanly on `WM_QUIT` or error.
@@ -664,7 +675,7 @@ mod win32 {
             }
         }
 
-        Ok(())
+        Ok(snapshot_remembered_modes())
     }
 }
 

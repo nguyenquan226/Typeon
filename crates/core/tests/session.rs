@@ -126,11 +126,13 @@ fn session_mode_priority_password_excluded_rule_remembered_global() {
                 process_name: "Game.exe".to_string(),
                 excluded: true,
                 mode: Some(InputMode::Vietnamese),
+                output_strategy: None,
             },
             AppRule {
                 process_name: "Code.exe".to_string(),
                 excluded: false,
                 mode: Some(InputMode::English),
+                output_strategy: None,
             },
         ],
         ..SessionConfig::default()

@@ -1,8 +1,8 @@
 //! Entry point for the Typeon Windows desktop application.
 //!
-//! Loads `config.toml`, `macros.toml`, and `exceptions.txt` (portable or `%APPDATA%\Typeon\`),
-//! keeps Windows login autostart in sync, runs silently in the system tray in release builds,
-//! and never logs keystrokes.
+//! Loads `config.toml`, `macros.toml`, `exceptions.txt`, and `state.toml`
+//! (portable or `%APPDATA%\Typeon\`), keeps Windows login autostart in sync,
+//! runs silently in the system tray in release builds, and never logs keystrokes.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
@@ -12,8 +12,8 @@ fn main() {
     use std::path::PathBuf;
 
     use ime_config::{
-        EXCEPTIONS_FILE_NAME, LoadOutcome, MACROS_FILE_NAME, load_config, load_exceptions,
-        load_macros, resolve_config_path, save_config,
+        EXCEPTIONS_FILE_NAME, LoadOutcome, MACROS_FILE_NAME, STATE_FILE_NAME, load_config,
+        load_exceptions, load_macros, load_state, resolve_config_path, save_config, save_state,
     };
     use ime_platform_windows::autostart::set_autostart;
     use ime_platform_windows::tray::{TrayPreferences, run_tray_app};
@@ -46,6 +46,8 @@ fn main() {
 
     let exceptions = load_exceptions(&data_dir.join(EXCEPTIONS_FILE_NAME));
     let macros = load_macros(&data_dir.join(MACROS_FILE_NAME));
+    let state_path = data_dir.join(STATE_FILE_NAME);
+    let remembered_modes = load_state(&state_path);
 
     if let Some(ref exe) = exe_path {
         let _ = set_autostart(app_config.general.autostart, exe);
@@ -72,9 +74,21 @@ fn main() {
         }
     });
 
-    if let Err(err) = run_tray_app(session_config, initial_autostart, Some(on_prefs_changed)) {
-        eprintln!("Typeon failed to start: {err}");
-        std::process::exit(1);
+    match run_tray_app(
+        session_config,
+        remembered_modes,
+        initial_autostart,
+        Some(on_prefs_changed),
+    ) {
+        Ok(final_modes) => {
+            if let Err(err) = save_state(&state_path, &final_modes) {
+                eprintln!("Typeon failed to save state: {err}");
+            }
+        }
+        Err(err) => {
+            eprintln!("Typeon failed to start: {err}");
+            std::process::exit(1);
+        }
     }
 }
 

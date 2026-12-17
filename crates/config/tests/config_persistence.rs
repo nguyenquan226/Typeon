@@ -7,11 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ime_config::{
     AppConfig, AppRuleConfig, CONFIG_FILE_NAME, ConfigInputMethod, ConfigInputMode,
-    ConfigToggleHotkey, ConfigToneStyle, EXCEPTIONS_FILE_NAME, LoadOutcome, MACROS_FILE_NAME,
-    PORTABLE_MARKER_NAME, load_config, load_exceptions, load_macros, resolve_config_path,
-    save_config, save_exceptions, save_macros,
+    ConfigOutputStrategy, ConfigToggleHotkey, ConfigToneStyle, EXCEPTIONS_FILE_NAME, LoadOutcome,
+    MACROS_FILE_NAME, PORTABLE_MARKER_NAME, STATE_FILE_NAME, load_config, load_exceptions,
+    load_macros, load_state, resolve_config_path, save_config, save_exceptions, save_macros,
+    save_state,
 };
-use ime_core::{InputMode, MacroTable, ToggleHotkey};
+use ime_core::{InputMode, MacroTable, OutputStrategy, ToggleHotkey};
 use ime_engine::{InputMethodKind, ToneStyle};
 
 struct TempDirGuard(PathBuf);
@@ -57,6 +58,7 @@ fn missing_file_returns_default_and_atomic_save_roundtrips() {
         process: "Code.exe".to_string(),
         excluded: false,
         mode: Some(ConfigInputMode::English),
+        output_strategy: Some(ConfigOutputStrategy::AutocompleteFix),
     });
 
     assert!(save_config(&path, &cfg).is_ok());
@@ -76,6 +78,13 @@ fn missing_file_returns_default_and_atomic_save_roundtrips() {
     assert_eq!(session_cfg.toggle_hotkey, ToggleHotkey::AltZ);
     assert_eq!(session_cfg.default_mode, InputMode::English);
     assert_eq!(session_cfg.app_rules.len(), 1);
+    assert_eq!(
+        session_cfg
+            .app_rules
+            .first()
+            .and_then(|r| r.output_strategy),
+        Some(OutputStrategy::AutocompleteFix)
+    );
 }
 
 #[test]
@@ -167,4 +176,13 @@ fn macros_and_exceptions_files_roundtrip_atomically() {
     assert!(save_exceptions(&exc_path, &words).is_ok());
     let loaded_exc = load_exceptions(&exc_path);
     assert_eq!(loaded_exc, words);
+
+    let state_path = tmp.0.join(STATE_FILE_NAME);
+    let mut modes = std::collections::HashMap::new();
+    modes.insert("Code.exe".to_string(), InputMode::English);
+    modes.insert("Zalo.exe".to_string(), InputMode::Vietnamese);
+    assert!(save_state(&state_path, &modes).is_ok());
+    let loaded_state = load_state(&state_path);
+    assert_eq!(loaded_state.get("code.exe"), Some(&InputMode::English));
+    assert_eq!(loaded_state.get("zalo.exe"), Some(&InputMode::Vietnamese));
 }
