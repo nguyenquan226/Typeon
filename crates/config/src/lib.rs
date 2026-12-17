@@ -4,11 +4,12 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use ime_core::{AppRule, InputMode, SessionConfig, ToggleHotkey};
+use ime_core::{AppRule, InputMode, MacroTable, SessionConfig, ToggleHotkey};
 use ime_engine::{EngineConfig, InputMethodKind, ToneStyle};
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,12 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 /// Configuration file name.
 pub const CONFIG_FILE_NAME: &str = "config.toml";
+
+/// Macro table file name stored alongside `config.toml`.
+pub const MACROS_FILE_NAME: &str = "macros.toml";
+
+/// Spell-check exception word list file name stored alongside `config.toml`.
+pub const EXCEPTIONS_FILE_NAME: &str = "exceptions.txt";
 
 /// Marker file next to the executable that enables portable mode.
 pub const PORTABLE_MARKER_NAME: &str = "portable.flag";
@@ -187,6 +194,10 @@ pub struct TypingConfig {
     pub spell_check: bool,
     /// Restore raw keystrokes when a word is invalid (or incomplete at commit).
     pub restore_invalid: bool,
+    /// Enable text-expansion macros.
+    pub macro_enabled: bool,
+    /// Allow macros to expand in English mode as well (never in password fields).
+    pub macro_in_english_mode: bool,
 }
 
 impl Default for TypingConfig {
@@ -194,6 +205,8 @@ impl Default for TypingConfig {
         Self {
             spell_check: true,
             restore_invalid: true,
+            macro_enabled: true,
+            macro_in_english_mode: false,
         }
     }
 }
@@ -224,15 +237,28 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Converts this persistent configuration into a runtime [`SessionConfig`].
+    /// Converts this persistent configuration into a runtime [`SessionConfig`] with empty
+    /// exception and macro tables.
     #[must_use]
     pub fn to_session_config(&self) -> SessionConfig {
+        self.to_session_config_with_data(Vec::new(), MacroTable::new())
+    }
+
+    /// Converts this persistent configuration into a runtime [`SessionConfig`], attaching
+    /// loaded spell-check `exceptions` and `macros`.
+    #[must_use]
+    pub fn to_session_config_with_data(
+        &self,
+        exceptions: Vec<String>,
+        macros: MacroTable,
+    ) -> SessionConfig {
         SessionConfig {
             engine: EngineConfig {
                 input_method: self.general.input_method.into(),
                 tone_style: self.general.tone_style.into(),
                 spell_check: self.typing.spell_check,
                 restore_invalid: self.typing.restore_invalid,
+                exceptions,
             },
             default_mode: self.general.default_mode.into(),
             toggle_hotkey: self.general.toggle_hotkey.into(),
@@ -245,6 +271,9 @@ impl AppConfig {
                     mode: r.mode.map(Into::into),
                 })
                 .collect(),
+            macro_enabled: self.typing.macro_enabled,
+            macro_in_english_mode: self.typing.macro_in_english_mode,
+            macros,
         }
     }
 }
@@ -393,6 +422,99 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
     {
         let mut file = File::create(&tmp_path).map_err(ConfigError::Io)?;
         file.write_all(serialized.as_bytes())
+            .map_err(ConfigError::Io)?;
+        file.sync_all().map_err(ConfigError::Io)?;
+    }
+
+    fs::rename(&tmp_path, path).map_err(ConfigError::Io)?;
+    Ok(())
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct MacrosFile {
+    #[serde(default)]
+    macros: BTreeMap<String, String>,
+}
+
+/// Loads `macros.toml` from `path`. Missing or unreadable files return an empty [`MacroTable`].
+#[must_use]
+pub fn load_macros(path: &Path) -> MacroTable {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return MacroTable::new();
+    };
+    let Ok(parsed) = toml::from_str::<MacrosFile>(&raw) else {
+        return MacroTable::new();
+    };
+    let mut table = MacroTable::new();
+    for (k, v) in parsed.macros {
+        table.insert(k, v);
+    }
+    table
+}
+
+/// Atomically writes `table` to `macros.toml` at `path`.
+pub fn save_macros(path: &Path, table: &MacroTable) -> Result<(), ConfigError> {
+    let mut map = BTreeMap::new();
+    for (k, v) in table.iter() {
+        map.insert(k.to_string(), v.to_string());
+    }
+    let doc = MacrosFile { macros: map };
+    let serialized =
+        toml::to_string_pretty(&doc).map_err(|e| ConfigError::Serialize(e.to_string()))?;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(ConfigError::Io)?;
+    }
+
+    let tmp_path = temp_path_for(path);
+    {
+        let mut file = File::create(&tmp_path).map_err(ConfigError::Io)?;
+        file.write_all(serialized.as_bytes())
+            .map_err(ConfigError::Io)?;
+        file.sync_all().map_err(ConfigError::Io)?;
+    }
+
+    fs::rename(&tmp_path, path).map_err(ConfigError::Io)?;
+    Ok(())
+}
+
+/// Loads line-separated spell-check exception words from `exceptions.txt`
+/// (blank lines and `#` comments are ignored).
+#[must_use]
+pub fn load_exceptions(path: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Atomically writes spell-check exception words to `exceptions.txt` at `path`.
+pub fn save_exceptions(path: &Path, words: &[String]) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(ConfigError::Io)?;
+    }
+
+    let mut content = String::from("# Custom Vietnamese spell-check exceptions (one per line)\n");
+    for word in words {
+        let trimmed = word.trim();
+        if !trimmed.is_empty() {
+            content.push_str(trimmed);
+            content.push('\n');
+        }
+    }
+
+    let tmp_path = temp_path_for(path);
+    {
+        let mut file = File::create(&tmp_path).map_err(ConfigError::Io)?;
+        file.write_all(content.as_bytes())
             .map_err(ConfigError::Io)?;
         file.sync_all().map_err(ConfigError::Io)?;
     }

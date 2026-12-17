@@ -67,6 +67,7 @@ fn vni_vectors_old_style() {
             tone_style: ToneStyle::Old,
             spell_check: false,
             restore_invalid: false,
+            ..EngineConfig::default()
         });
         let screen = simulate_typing(&mut engine, input);
         assert_eq!(

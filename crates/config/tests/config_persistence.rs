@@ -7,10 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ime_config::{
     AppConfig, AppRuleConfig, CONFIG_FILE_NAME, ConfigInputMethod, ConfigInputMode,
-    ConfigToggleHotkey, ConfigToneStyle, LoadOutcome, PORTABLE_MARKER_NAME, load_config,
-    resolve_config_path, save_config,
+    ConfigToggleHotkey, ConfigToneStyle, EXCEPTIONS_FILE_NAME, LoadOutcome, MACROS_FILE_NAME,
+    PORTABLE_MARKER_NAME, load_config, load_exceptions, load_macros, resolve_config_path,
+    save_config, save_exceptions, save_macros,
 };
-use ime_core::{InputMode, ToggleHotkey};
+use ime_core::{InputMode, MacroTable, ToggleHotkey};
 use ime_engine::{InputMethodKind, ToneStyle};
 
 struct TempDirGuard(PathBuf);
@@ -142,4 +143,28 @@ fn resolve_config_path_prefers_portable_over_appdata() {
     assert!(fs::write(exe_dir.join(PORTABLE_MARKER_NAME), "").is_ok());
     let portable = resolve_config_path(Some(&exe_dir), Some(&appdata));
     assert_eq!(portable, exe_dir.join(CONFIG_FILE_NAME));
+}
+
+#[test]
+fn macros_and_exceptions_files_roundtrip_atomically() {
+    let tmp = TempDirGuard::new("macros_exc");
+    let macros_path = tmp.0.join(MACROS_FILE_NAME);
+    let exc_path = tmp.0.join(EXCEPTIONS_FILE_NAME);
+
+    let mut table = MacroTable::new();
+    table.insert("vn", "Việt Nam");
+    table.insert("sig", "Trân trọng,\nTypeon");
+    assert!(save_macros(&macros_path, &table).is_ok());
+    let loaded_macros = load_macros(&macros_path);
+    assert_eq!(loaded_macros.expand("vn").as_deref(), Some("Việt Nam"));
+    assert_eq!(loaded_macros.expand("VN").as_deref(), Some("VIỆT NAM"));
+    assert_eq!(
+        loaded_macros.expand("sig").as_deref(),
+        Some("Trân trọng,\nTypeon")
+    );
+
+    let words = vec!["Đắk".to_string(), "Lắk".to_string()];
+    assert!(save_exceptions(&exc_path, &words).is_ok());
+    let loaded_exc = load_exceptions(&exc_path);
+    assert_eq!(loaded_exc, words);
 }

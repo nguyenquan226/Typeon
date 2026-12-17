@@ -40,6 +40,7 @@ fn type_sequence(method: InputMethodKind, tone_style: ToneStyle, input: &str) ->
         tone_style,
         spell_check: false,
         restore_invalid: false,
+        ..EngineConfig::default()
     });
     let mut screen = String::new();
     for ch in input.chars() {

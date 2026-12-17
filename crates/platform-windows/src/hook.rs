@@ -200,15 +200,16 @@ impl WindowsHook {
     }
 }
 
-/// Returns `(effective_mode, input_method, tone_style)` of the active hook session, if running.
+/// Returns `(effective_mode, input_method, tone_style, spell_check)` of the active hook session, if running.
 #[must_use]
-pub fn active_state() -> Option<(InputMode, InputMethodKind, ToneStyle)> {
+pub fn active_state() -> Option<(InputMode, InputMethodKind, ToneStyle, bool)> {
     let guard = RUNTIME.lock().ok()?;
     let runtime = guard.as_ref()?;
     Some((
         runtime.session.effective_mode(),
         runtime.session.config().engine.input_method,
         runtime.session.config().engine.tone_style,
+        runtime.session.config().engine.spell_check,
     ))
 }
 
@@ -238,6 +239,15 @@ pub fn set_active_tone_style(style: ToneStyle) {
         && let Some(runtime) = guard.as_mut()
     {
         runtime.session.set_tone_style(style);
+    }
+}
+
+/// Enables or disables spell checking and invalid-word restore on the active hook session.
+pub fn set_active_spell_check(enabled: bool) {
+    if let Ok(mut guard) = RUNTIME.lock()
+        && let Some(runtime) = guard.as_mut()
+    {
+        runtime.session.set_spell_check(enabled);
     }
 }
 

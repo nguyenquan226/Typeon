@@ -9,6 +9,10 @@ pub enum InjectEvent {
     BackspaceDown,
     /// Virtual Backspace key up.
     BackspaceUp,
+    /// Virtual Enter/Return key down (used for `\n` in multiline macros).
+    EnterDown,
+    /// Virtual Enter/Return key up.
+    EnterUp,
     /// UTF-16 code unit key down (`KEYEVENTF_UNICODE`).
     UnicodeDown(u16),
     /// UTF-16 code unit key up (`KEYEVENTF_UNICODE | KEYEVENTF_KEYUP`).
@@ -28,6 +32,14 @@ pub fn build_edit_events(edit: &Edit, trailing_char: Option<char>) -> Vec<Inject
 
     let mut utf16_buf = [0u16; 2];
     for ch in edit.insert.chars() {
+        if ch == '\n' {
+            events.push(InjectEvent::EnterDown);
+            events.push(InjectEvent::EnterUp);
+            continue;
+        }
+        if ch == '\r' {
+            continue;
+        }
         for unit in ch.encode_utf16(&mut utf16_buf).iter().copied() {
             events.push(InjectEvent::UnicodeDown(unit));
             events.push(InjectEvent::UnicodeUp(unit));
@@ -51,7 +63,7 @@ mod win32 {
     use ime_engine::Edit;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK,
+        KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_RETURN,
     };
 
     use super::{InjectEvent, build_edit_events};
@@ -87,6 +99,8 @@ mod win32 {
             .map(|ev| match ev {
                 InjectEvent::BackspaceDown => make_key_input(VK_BACK, 0, KEYBD_EVENT_FLAGS(0)),
                 InjectEvent::BackspaceUp => make_key_input(VK_BACK, 0, KEYEVENTF_KEYUP),
+                InjectEvent::EnterDown => make_key_input(VK_RETURN, 0, KEYBD_EVENT_FLAGS(0)),
+                InjectEvent::EnterUp => make_key_input(VK_RETURN, 0, KEYEVENTF_KEYUP),
                 InjectEvent::UnicodeDown(unit) => {
                     make_key_input(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE)
                 }

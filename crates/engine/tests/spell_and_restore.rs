@@ -173,3 +173,29 @@ fn disabling_spell_check_keeps_incomplete_syllables_without_restore() {
     let screen = type_and_commit(&mut engine, "vieet");
     assert_eq!(screen, "viêt");
 }
+
+#[test]
+fn exception_dictionary_allows_dak_lak_and_restores_incomplete_prefix() {
+    let config = EngineConfig {
+        exceptions: vec!["Đắk".to_string(), "Lắk".to_string()],
+        ..EngineConfig::default()
+    };
+
+    let mut engine = Engine::new(config.clone());
+    assert_eq!(type_and_commit(&mut engine, "Ddawks"), "Đắk");
+    assert_eq!(type_and_commit(&mut engine, "Lawks"), "Lắk");
+    assert_eq!(type_and_commit(&mut engine, "ddawks"), "đắk");
+
+    // Incomplete prefix without required acute tone restores on commit.
+    let mut incomplete = Engine::new(config);
+    assert_eq!(type_only(&mut incomplete, "Ddawk"), "Đăk");
+    assert_eq!(incomplete.spell_status(), SpellStatus::Incomplete);
+    let mut screen = "Đăk".to_string();
+    if let Some(edit) = incomplete.commit() {
+        for _ in 0..edit.backspaces {
+            screen.pop();
+        }
+        screen.push_str(&edit.insert);
+    }
+    assert_eq!(screen, "Ddawk");
+}

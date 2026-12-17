@@ -63,6 +63,8 @@ pub struct EngineConfig {
     pub spell_check: bool,
     /// Whether to restore raw keystrokes when a syllable is invalid (or incomplete at commit).
     pub restore_invalid: bool,
+    /// Extra words accepted as valid despite Vietnamese spelling rules (e.g. `Đắk`, `Lắk`).
+    pub exceptions: Vec<String>,
 }
 
 impl Default for EngineConfig {
@@ -72,6 +74,7 @@ impl Default for EngineConfig {
             tone_style: ToneStyle::Old,
             spell_check: true,
             restore_invalid: true,
+            exceptions: Vec::new(),
         }
     }
 }
@@ -197,11 +200,15 @@ impl Engine {
         &self.raw
     }
 
-    /// Evaluates the current syllable against Vietnamese spelling rules.
+    /// Evaluates the current syllable against Vietnamese spelling rules (including user exceptions).
     #[must_use]
     pub fn spell_status(&self) -> SpellStatus {
         let parsed = self.parse_current();
-        spell::check_parsed(&parsed)
+        spell::check_parsed_with_exceptions(
+            &parsed,
+            self.config.tone_style,
+            &self.config.exceptions,
+        )
     }
 
     /// Processes a single key input and returns whether to pass it through or replace text.
@@ -251,10 +258,15 @@ impl Engine {
     /// (e.g. an incomplete or invalid syllable when `spell_check` and `restore_invalid` are enabled).
     pub fn commit(&mut self) -> Option<Edit> {
         let parsed = self.parse_current();
+        let status = spell::check_parsed_with_exceptions(
+            &parsed,
+            self.config.tone_style,
+            &self.config.exceptions,
+        );
         let should_restore = self.config.spell_check
             && self.config.restore_invalid
             && self.display != self.raw
-            && spell::check_parsed(&parsed) != SpellStatus::Valid
+            && status != SpellStatus::Valid
             && !spell::is_plain_cancelled_ascii(&parsed);
 
         let edit = if should_restore {
@@ -288,7 +300,11 @@ impl Engine {
     fn should_restore_immediately(&self, parsed: &transform::ParsedSyllable) -> bool {
         self.config.spell_check
             && self.config.restore_invalid
-            && spell::check_parsed(parsed) == SpellStatus::Invalid
+            && spell::check_parsed_with_exceptions(
+                parsed,
+                self.config.tone_style,
+                &self.config.exceptions,
+            ) == SpellStatus::Invalid
             && !spell::is_plain_cancelled_ascii(parsed)
     }
 

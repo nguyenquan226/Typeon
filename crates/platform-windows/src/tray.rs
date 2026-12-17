@@ -103,7 +103,7 @@ mod win32 {
     use super::{BADGE_SIZE, build_badge_bgra};
     use crate::hook::{
         HookError, WindowsHook, active_state, reinstall_active_hooks, set_active_input_method,
-        set_active_tone_style, toggle_active_mode,
+        set_active_spell_check, set_active_tone_style, toggle_active_mode,
     };
     use crate::single_instance::{DEFAULT_MUTEX_NAME, SingleInstanceError, SingleInstanceGuard};
 
@@ -119,6 +119,7 @@ mod win32 {
     const CMD_TONE_NEW: usize = 1005;
     const CMD_TOGGLE_AUTOSTART: usize = 1006;
     const CMD_REINSTALL_HOOKS: usize = 1007;
+    const CMD_TOGGLE_SPELL_CHECK: usize = 1008;
     const CMD_EXIT: usize = 1099;
 
     /// Snapshot of user-changeable preferences controlled from the tray menu.
@@ -128,6 +129,8 @@ mod win32 {
         pub input_method: InputMethodKind,
         /// Active tone placement style (Old or New).
         pub tone_style: ToneStyle,
+        /// Whether spell checking and invalid-word restoration are enabled.
+        pub spell_check: bool,
         /// Whether autostart on Windows login is enabled.
         pub autostart: bool,
     }
@@ -259,10 +262,11 @@ mod win32 {
     }
 
     fn show_context_menu(hwnd: HWND) {
-        let (mode, method, tone_style) = active_state().unwrap_or((
+        let (mode, method, tone_style, spell_check) = active_state().unwrap_or((
             InputMode::Vietnamese,
             InputMethodKind::Telex,
             ToneStyle::Old,
+            true,
         ));
         let autostart = TRAY_STATE
             .lock()
@@ -321,6 +325,18 @@ mod win32 {
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
+            let spell_flag = if spell_check {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
+            let _ = AppendMenuW(
+                menu,
+                spell_flag,
+                CMD_TOGGLE_SPELL_CHECK,
+                w!("Spell check & restore English"),
+            );
+
             let autostart_flag = if autostart {
                 MF_STRING | MF_CHECKED
             } else {
@@ -353,7 +369,7 @@ mod win32 {
     }
 
     fn notify_prefs_changed() {
-        let Some((_, input_method, tone_style)) = active_state() else {
+        let Some((_, input_method, tone_style, spell_check)) = active_state() else {
             return;
         };
         if let Ok(mut guard) = TRAY_STATE.lock()
@@ -362,6 +378,7 @@ mod win32 {
             let prefs = TrayPreferences {
                 input_method,
                 tone_style,
+                spell_check,
                 autostart: state.autostart,
             };
             if let Some(cb) = state.on_prefs_changed.as_mut() {
@@ -372,7 +389,7 @@ mod win32 {
 
     fn re_add_tray_icon() {
         let mode = active_state()
-            .map(|(m, _, _)| m)
+            .map(|(m, _, _, _)| m)
             .unwrap_or(InputMode::Vietnamese);
         if let Ok(guard) = TRAY_STATE.lock()
             && let Some(state) = guard.as_ref()
@@ -464,6 +481,11 @@ mod win32 {
                         }
                         CMD_TONE_NEW => {
                             set_active_tone_style(ToneStyle::New);
+                            notify_prefs_changed();
+                        }
+                        CMD_TOGGLE_SPELL_CHECK => {
+                            let current = active_state().map(|(_, _, _, s)| s).unwrap_or(true);
+                            set_active_spell_check(!current);
                             notify_prefs_changed();
                         }
                         CMD_TOGGLE_AUTOSTART => {
