@@ -1,7 +1,7 @@
 //! Telex input method interpretation and raw-key syllable rendering.
 
 use crate::unicode::{Diacritic, VowelBase, compose_d, compose_vowel, vowel_base};
-use crate::{Action, InputMethod, Syllable, Tone};
+use crate::{Action, InputMethod, Syllable, Tone, ToneStyle};
 
 /// Standard Telex input method.
 #[derive(Debug, Clone, Copy, Default)]
@@ -71,10 +71,38 @@ impl LetterCell {
     }
 }
 
+/// Returns the index where the vowel nucleus starts, folding `u` in `qu` and `i` in `gi`
+/// into the onset whenever another vowel follows them.
+fn nucleus_start_index(cells: &[LetterCell]) -> Option<usize> {
+    let first_vowel = cells.iter().position(|c| c.vowel().is_some())?;
+    let has_following_vowel = cells
+        .iter()
+        .skip(first_vowel + 1)
+        .any(|c| c.vowel().is_some());
+
+    if has_following_vowel && first_vowel == 1 {
+        let c0 = cells.first().map(|c| c.base);
+        let c1 = cells.get(1);
+        let is_qu =
+            c0 == Some('q') && c1.is_some_and(|c| c.base == 'u' && c.diacritic == Diacritic::None);
+        let is_gi =
+            c0 == Some('g') && c1.is_some_and(|c| c.base == 'i' && c.diacritic == Diacritic::None);
+        if is_qu || is_gi {
+            return cells
+                .iter()
+                .enumerate()
+                .skip(2)
+                .find_map(|(idx, c)| c.vowel().map(|_| idx));
+        }
+    }
+
+    Some(first_vowel)
+}
+
 /// Builds a [`Syllable`] snapshot from the current letter buffer so [`InputMethod::interpret`]
 /// can inspect onset, nucleus, coda, and tone.
 fn build_syllable(cells: &[LetterCell], tone: Tone) -> Syllable {
-    let first_vowel = cells.iter().position(|c| c.vowel().is_some());
+    let first_vowel = nucleus_start_index(cells);
     let last_vowel = cells.iter().rposition(|c| c.vowel().is_some());
 
     let mut onset = String::new();
@@ -82,7 +110,7 @@ fn build_syllable(cells: &[LetterCell], tone: Tone) -> Syllable {
     let mut coda = String::new();
 
     match (first_vowel, last_vowel) {
-        (Some(start), Some(end)) => {
+        (Some(start), Some(end)) if start <= end => {
             for (idx, cell) in cells.iter().enumerate() {
                 let ch = cell.render(Tone::Level);
                 if idx < start {
@@ -110,7 +138,7 @@ fn build_syllable(cells: &[LetterCell], tone: Tone) -> Syllable {
 }
 
 /// Recomputes the displayed Vietnamese syllable from raw Telex keystrokes.
-pub(crate) fn render_telex(raw: &str) -> String {
+pub(crate) fn render_telex(raw: &str, tone_style: ToneStyle) -> String {
     let telex = Telex;
     let mut cells: Vec<LetterCell> = Vec::new();
     let mut tone = Tone::Level;
@@ -127,10 +155,12 @@ pub(crate) fn render_telex(raw: &str) -> String {
         }
     }
 
+    apply_uo_horn_exception(&mut cells);
+
     let tone_idx = if tone == Tone::Level {
         None
     } else {
-        select_tone_index(&cells)
+        select_tone_index(&cells, tone_style)
     };
 
     let mut out = String::with_capacity(cells.len());
@@ -215,11 +245,49 @@ fn apply_horn(cells: &mut Vec<LetterCell>, is_upper: bool) {
     });
 }
 
-/// Selects the index in `cells` that should carry the syllable's tone mark.
-fn select_tone_index(cells: &[LetterCell]) -> Option<usize> {
+/// When `uo` + horn has no coda (nothing after `o`) and the onset is `th`, `h`, or `kh`,
+/// Vietnamese writes `uơ` (`thuở`, `huơ`, `khuơ`) instead of `ươ`.
+fn apply_uo_horn_exception(cells: &mut [LetterCell]) {
+    if cells.len() < 3 {
+        return;
+    }
+    let u_idx = cells.len() - 2;
+    let o_idx = cells.len() - 1;
+
+    let is_uo_horn = cells
+        .get(u_idx)
+        .is_some_and(|c| c.vowel() == Some(VowelBase::U) && c.diacritic == Diacritic::Horn)
+        && cells
+            .get(o_idx)
+            .is_some_and(|c| c.vowel() == Some(VowelBase::O) && c.diacritic == Diacritic::Horn);
+
+    if !is_uo_horn {
+        return;
+    }
+
+    let onset_matches = match u_idx {
+        1 => cells.first().is_some_and(|c| c.base == 'h'),
+        2 => {
+            let c0 = cells.first().map(|c| c.base);
+            let c1 = cells.get(1).map(|c| c.base);
+            matches!((c0, c1), (Some('t' | 'k'), Some('h')))
+        }
+        _ => false,
+    };
+
+    if onset_matches && let Some(u_cell) = cells.get_mut(u_idx) {
+        u_cell.diacritic = Diacritic::None;
+    }
+}
+
+/// Selects the index in `cells` that should carry the syllable's tone mark
+/// according to the 5-step rule (after folding `qu`/`gi` into the onset).
+fn select_tone_index(cells: &[LetterCell], tone_style: ToneStyle) -> Option<usize> {
+    let nucleus_start = nucleus_start_index(cells)?;
     let vowel_indices: Vec<usize> = cells
         .iter()
         .enumerate()
+        .skip(nucleus_start)
         .filter_map(|(idx, c)| c.vowel().map(|_| idx))
         .collect();
 
@@ -241,11 +309,29 @@ fn select_tone_index(cells: &[LetterCell]) -> Option<usize> {
         return Some(last_vowel);
     }
 
-    // 3. If the nucleus has 3 vowels, place on the middle vowel.
+    // 3. If the nucleus has 3 vowels, place on the middle vowel (`ngoài`, `khuỷu`).
     if vowel_indices.len() >= 3 {
         return vowel_indices.get(1).copied();
     }
 
-    // 4. Otherwise place on the first vowel.
+    // 4. For `oa`, `oe`, `uy` without a coda, obey old (`hòa`) vs new (`hoà`) style.
+    if vowel_indices.len() == 2 {
+        let second_vowel = *vowel_indices.get(1)?;
+        let v0 = cells.get(first_vowel).and_then(LetterCell::vowel);
+        let v1 = cells.get(second_vowel).and_then(LetterCell::vowel);
+        let is_oa_oe_uy = matches!(
+            (v0, v1),
+            (Some(VowelBase::O), Some(VowelBase::A | VowelBase::E))
+                | (Some(VowelBase::U), Some(VowelBase::Y))
+        );
+        if is_oa_oe_uy {
+            return match tone_style {
+                ToneStyle::Old => Some(first_vowel),
+                ToneStyle::New => Some(second_vowel),
+            };
+        }
+    }
+
+    // 5. Otherwise place on the first vowel (`mái`, `mùa`, `mía`).
     Some(first_vowel)
 }

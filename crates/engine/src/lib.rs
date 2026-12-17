@@ -218,7 +218,7 @@ impl Engine {
 
     fn render_raw(&self) -> String {
         match self.config.input_method {
-            InputMethodKind::Telex => telex::render_telex(&self.raw),
+            InputMethodKind::Telex => telex::render_telex(&self.raw, self.config.tone_style),
             InputMethodKind::Vni => self.raw.clone(),
         }
     }
