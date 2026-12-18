@@ -48,6 +48,15 @@ Stored in `%APPDATA%\Typeon\` by default, or next to `typeon.exe` in **portable 
 
 - **Password field detection:** Typeon probes Win32 `ES_PASSWORD` and `EM_GETPASSWORDCHAR` asynchronously on a background thread and disables transformation/buffering when detected. Custom-drawn controls or Chromium/Electron web password fields that do not expose Win32 Edit styles may not be detected automatically; use `Ctrl+Shift` (or per-app rules) if needed.
 - **Elevated (Administrator) applications:** Windows UIPI prevents a standard-privilege hook from sending input into elevated windows unless Typeon runs with matching elevation.
+- **Address bars & inline autocomplete (Chrome, Edge, Excel):** Inline autocomplete selections can interfere with plain Backspace replacement; add an `[[apps]]` rule with `output_strategy = "autocomplete_fix"` for `chrome.exe`, `msedge.exe`, or `EXCEL.EXE`.
+- **English words that are valid Vietnamese syllables:** In Vietnamese mode, Telex words such as `test` (`tét`), `Rust` (`Rút`), `mix` (`mĩ`), `six` (`sĩ`), or `see` (`sê`) form valid Vietnamese syllables. Mark terminals as `excluded = true` in `config.toml` or press `` Alt+` `` to bypass a single word.
+- **Macro keywords & hot-reload:** Macro lookup matches the transformed syllable text (so avoid Telex transform sequences such as `dd` as macro keys). Manual edits to `config.toml`, `macros.toml`, or `exceptions.txt` take effect after restarting Typeon.
+- **Keyboard layout & other IMEs:** Virtual-key mapping targets the standard US layout. Disable Windows' built-in Vietnamese IME and other hook-based IMEs (UniKey/EVKey/OpenKey) while using Typeon.
+
+## Uninstalling
+
+1. Right-click the Typeon tray icon, uncheck **Start with Windows**, then click **Exit Typeon** (or remove the `Typeon` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+2. Delete `typeon.exe` and (if not using portable mode) `%APPDATA%\Typeon\`.
 
 ## Checks
 

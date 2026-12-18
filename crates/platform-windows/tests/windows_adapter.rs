@@ -9,7 +9,7 @@ use ime_engine::Edit;
 use ime_platform_windows::inject::{
     InjectEvent, TrailingKey, build_bypass_restore_events, build_clipboard_paste_events,
     build_commit_events_with_strategy, build_edit_events, build_edit_events_with_strategy,
-    split_commit_events,
+    is_extended_inject_event, normalize_clipboard_newlines, split_commit_events,
 };
 use ime_platform_windows::keymap::{
     INJECTED_EXTRA_INFO, VK_OEM_3, is_self_injected, is_word_bypass_hotkey, vk_to_session_key,
@@ -489,5 +489,30 @@ fn split_commit_events_separates_delete_phase_from_insert_and_trailing() {
             InjectEvent::EnterDown,
             InjectEvent::EnterUp,
         ]
+    );
+}
+
+#[test]
+fn left_arrow_events_require_extended_key_flag_for_shift_selection() {
+    assert!(is_extended_inject_event(InjectEvent::LeftDown));
+    assert!(is_extended_inject_event(InjectEvent::LeftUp));
+    assert!(!is_extended_inject_event(InjectEvent::BackspaceDown));
+    assert!(!is_extended_inject_event(InjectEvent::ShiftDown));
+    assert!(!is_extended_inject_event(InjectEvent::UnicodeDown(
+        u16::from(b'a')
+    )));
+}
+
+#[test]
+fn clipboard_newlines_normalize_lf_to_crlf_without_doubling() {
+    assert_eq!(normalize_clipboard_newlines(""), "");
+    assert_eq!(normalize_clipboard_newlines("Việt Nam"), "Việt Nam");
+    assert_eq!(
+        normalize_clipboard_newlines("Số 1 Đường A\nPhường B\nQuận C"),
+        "Số 1 Đường A\r\nPhường B\r\nQuận C"
+    );
+    assert_eq!(
+        normalize_clipboard_newlines("Line 1\r\nLine 2\nLine 3"),
+        "Line 1\r\nLine 2\r\nLine 3"
     );
 }

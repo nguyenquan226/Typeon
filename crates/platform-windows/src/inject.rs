@@ -46,6 +46,31 @@ pub enum InjectEvent {
     UnicodeUp(u16),
 }
 
+/// Returns `true` when `event` represents a Win32 extended virtual key (such as navigation
+/// arrows) that must carry `KEYEVENTF_EXTENDEDKEY` so `Shift+Left` selects text reliably
+/// even while Num Lock is enabled.
+#[must_use]
+pub const fn is_extended_inject_event(event: InjectEvent) -> bool {
+    matches!(event, InjectEvent::LeftDown | InjectEvent::LeftUp)
+}
+
+/// Normalizes bare `\n` line endings to Windows `\r\n` (CRLF) without doubling existing `\r\n`
+/// sequences, ensuring `CF_UNICODETEXT` clipboard pastes break lines in classic Win32 `Edit`
+/// controls as well as modern editors.
+#[must_use]
+pub fn normalize_clipboard_newlines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
+        }
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    out
+}
+
 /// Word-boundary key re-emitted at the end of a `CommitAndPass` edit so it never races
 /// ahead of or interleaves with injected Backspaces and replacement characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,14 +284,15 @@ mod win32 {
     };
     use windows::Win32::System::Ole::CF_UNICODETEXT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_LEFT, VK_LMENU,
-        VK_RETURN, VK_RMENU, VK_SHIFT, VK_TAB, VK_V,
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_LEFT,
+        VK_LMENU, VK_RETURN, VK_RMENU, VK_SHIFT, VK_TAB, VK_V,
     };
 
     use super::{
         InjectEvent, TrailingKey, build_bypass_restore_events,
-        build_clipboard_paste_events_for_key, split_commit_events,
+        build_clipboard_paste_events_for_key, is_extended_inject_event,
+        normalize_clipboard_newlines, split_commit_events,
     };
     use crate::keymap::INJECTED_EXTRA_INFO;
 
@@ -301,8 +327,24 @@ mod win32 {
                 InjectEvent::TabUp => make_key_input(VK_TAB, 0, KEYEVENTF_KEYUP),
                 InjectEvent::ShiftDown => make_key_input(VK_SHIFT, 0, KEYBD_EVENT_FLAGS(0)),
                 InjectEvent::ShiftUp => make_key_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
-                InjectEvent::LeftDown => make_key_input(VK_LEFT, 0, KEYBD_EVENT_FLAGS(0)),
-                InjectEvent::LeftUp => make_key_input(VK_LEFT, 0, KEYEVENTF_KEYUP),
+                InjectEvent::LeftDown => make_key_input(
+                    VK_LEFT,
+                    0,
+                    if is_extended_inject_event(ev) {
+                        KEYEVENTF_EXTENDEDKEY
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    },
+                ),
+                InjectEvent::LeftUp => make_key_input(
+                    VK_LEFT,
+                    0,
+                    if is_extended_inject_event(ev) {
+                        KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+                    } else {
+                        KEYEVENTF_KEYUP
+                    },
+                ),
                 InjectEvent::CtrlDown => make_key_input(VK_CONTROL, 0, KEYBD_EVENT_FLAGS(0)),
                 InjectEvent::CtrlUp => make_key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP),
                 InjectEvent::AltLeftUp => make_key_input(VK_LMENU, 0, KEYEVENTF_KEYUP),
@@ -469,7 +511,8 @@ mod win32 {
         strategy: OutputStrategy,
     ) -> Result<(), ()> {
         let previous = read_clipboard_utf16();
-        let units: Vec<u16> = edit.insert.encode_utf16().collect();
+        let normalized = normalize_clipboard_newlines(&edit.insert);
+        let units: Vec<u16> = normalized.encode_utf16().collect();
         write_clipboard_utf16(&units)?;
 
         let events = build_clipboard_paste_events_for_key(edit.backspaces, trailing, strategy);
