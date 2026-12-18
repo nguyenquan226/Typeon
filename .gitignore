@@ -5,3 +5,10 @@
 .idea/
 *.log
 .codex-last-message.txt
+
+# Local documentation, test plans/results, test kits, and release packages
+/docs/
+/dist/
+/local-test-kit/
+result_*_intergation_test.txt
+result_*_integration_test.txt
