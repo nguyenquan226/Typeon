@@ -19,7 +19,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo build --workspace
       - run: cargo test --workspace
-      - uses: EmbarkStudios/cargo-deny-action@v2
 
   core-linux:
     runs-on: ubuntu-latest
@@ -28,3 +27,7 @@ jobs:
       - name: Show toolchain
         run: rustup show
       - run: cargo test -p ime-engine -p ime-core -p ime-config
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check
