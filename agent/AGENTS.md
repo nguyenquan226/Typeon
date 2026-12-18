@@ -25,7 +25,7 @@ Chi tiết trong skill `.agents/skills/typeon-feature-workflow/SKILL.md`. Tóm t
 - Nhánh chính là `master`. Code và test trên nhánh con; kiểm tra xanh và được tôi đồng ý thì gộp (`--no-fast-forward`) vào `master`, rồi push. Không code trực tiếp trên `master`, không `--force`, không `--no-verify`.
 - Push chỉ khi tôi yêu cầu hoặc đã đồng ý.
 - Cây làm việc phải sạch trước khi bắt đầu slice mới.
-- Dùng Codex CLI (`codex exec`) để viết phần cài đặt code; agent chính viết test, review diff và chạy kiểm tra. Codex không được commit, push, thêm dependency hay đổi API `core`.
+- **Code và triển khai (implement):** luôn dùng Codex CLI (`codex exec`). **Điều tra (investigate) và kiểm thử (testing):** agent chính (Antigravity) thực hiện cùng với Codex, đồng thời quản lý git, review diff và chạy bộ kiểm tra cuối. Codex không được commit, push, đổi nhánh, xóa file, thêm dependency hay đổi API `core`.
 
 ## Ràng buộc
 
