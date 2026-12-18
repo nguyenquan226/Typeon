@@ -9,16 +9,16 @@ description: Quy trình làm từng chức năng của dự án Typeon - tạo n
 
 ## Vai trò
 
-- **Agent chính (Antigravity):** lập kế hoạch, quản lý git, viết test vector, chạy kiểm tra, review diff, báo cáo.
-- **Codex CLI:** viết phần code của một slice theo prompt rõ ràng. Không để Codex commit, push, đổi nhánh hay thêm dependency.
+- **Codex CLI (`codex exec`):** thực hiện toàn bộ phần viết code và triển khai (implement) theo prompt rõ ràng; phối hợp cùng Antigravity trong quá trình điều tra (investigate) và kiểm thử (testing). Không để Codex commit, push, đổi nhánh, xóa file, thêm dependency hay đổi API công khai của `core`.
+- **Agent chính (Antigravity):** lập kế hoạch, quản lý git, phối hợp cùng Codex trong điều tra (investigate) và kiểm thử (testing), review diff, chạy bộ kiểm tra thật và báo cáo.
 
 ## Các bước (mỗi slice một vòng)
 
 1. **Chọn slice.** Mỗi lần chỉ một slice trong kế hoạch (ví dụ `M1.2`). Trình bày kế hoạch ngắn và chờ người dùng duyệt trước khi sửa code.
 2. **Kiểm tra cây làm việc.** `git status` phải sạch. Nếu còn thay đổi chưa commit, dừng và hỏi.
 3. **Tạo nhánh** (xem mục Nhánh). Không làm trực tiếp trên `master`.
-4. **Viết test trước.** Thêm test hoặc test vector (`tests/data/*.tsv`) cho slice và xác nhận chúng thất bại đúng lý do.
-5. **Giao Codex viết code** (xem mục Codex). Chỉ giao phần cài đặt cho tới khi test pass.
+4. **Điều tra & viết test trước.** Antigravity cùng Codex điều tra vấn đề, thêm test hoặc test vector (`tests/data/*.tsv`) cho slice và xác nhận chúng thất bại đúng lý do.
+5. **Giao Codex triển khai (implement)** (xem mục Codex). Mọi bước viết code và chỉnh sửa cài đặt giao cho Codex thực hiện cho tới khi test pass.
 6. **Review diff** bằng `git diff`. Kiểm tra: không `unwrap`/`expect`/`panic!`, không `unsafe` ngoài `ffi` và `platform-windows`, không cắt `&str` theo byte, không log nội dung phím, không có dependency hay thay đổi API ngoài phạm vi. Sửa hoặc yêu cầu Codex sửa.
 7. **Chạy kiểm tra thật** và báo kết quả nguyên văn:
    ```powershell
