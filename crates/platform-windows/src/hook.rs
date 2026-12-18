@@ -162,7 +162,7 @@ impl WindowsHook {
             // SAFETY: `GetForegroundWindow` is safe to call from any UI thread.
             let fg = unsafe { GetForegroundWindow() };
             if !fg.is_invalid() {
-                let process_name = process_name_for_hwnd(fg);
+                let process_name = process_name_for_pid(hwnd_pid(fg));
                 let _ = session.handle_event(SessionEvent::FocusChanged(WindowContext {
                     process_name: process_name.clone(),
                     is_password: false,
@@ -208,6 +208,7 @@ impl WindowsHook {
                 WINEVENT_OUTOFCONTEXT,
             )
         };
+        // SAFETY: The same out-of-context callback handles object focus on this message thread.
         let focus_event_hook = unsafe {
             SetWinEventHook(
                 EVENT_OBJECT_FOCUS,
@@ -393,12 +394,24 @@ pub fn extract_exe_name(full_path: &str) -> String {
         .to_string()
 }
 
-fn process_name_for_hwnd(hwnd: HWND) -> String {
+/// Returns `true` when focus events for `hwnd_pid` should be ignored because they belong
+/// to Typeon's own process (e.g. the tray popup flyout), keeping per-app V/E mode bound
+/// to the user's active application.
+#[must_use]
+pub const fn should_ignore_focus_pid(hwnd_pid: u32, self_pid: u32) -> bool {
+    hwnd_pid != 0 && hwnd_pid == self_pid
+}
+
+fn hwnd_pid(hwnd: HWND) -> u32 {
     let mut pid: u32 = 0;
     // SAFETY: `pid` is a valid mutable `u32` pointer for `GetWindowThreadProcessId`.
     unsafe {
         let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
+    pid
+}
+
+fn process_name_for_pid(pid: u32) -> String {
     if pid == 0 {
         return String::new();
     }
@@ -600,7 +613,11 @@ unsafe extern "system" fn win_event_proc(
         if !matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_FOCUS) || hwnd.is_invalid() {
             return;
         }
-        let process_name = process_name_for_hwnd(hwnd);
+        let pid = hwnd_pid(hwnd);
+        if should_ignore_focus_pid(pid, std::process::id()) {
+            return;
+        }
+        let process_name = process_name_for_pid(pid);
         if let Ok(mut guard) = RUNTIME.try_lock()
             && let Some(runtime) = guard.as_mut()
         {
