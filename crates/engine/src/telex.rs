@@ -20,11 +20,7 @@ impl InputMethod for Telex {
             'a' if nucleus_has_base(&current.nucleus, VowelBase::A) => Action::Circumflex,
             'e' if nucleus_has_base(&current.nucleus, VowelBase::E) => Action::Circumflex,
             'o' if nucleus_has_base(&current.nucleus, VowelBase::O) => Action::Circumflex,
-            'w' if nucleus_has_base(&current.nucleus, VowelBase::O)
-                || nucleus_has_base(&current.nucleus, VowelBase::U) =>
-            {
-                Action::Horn
-            }
+            'w' if nucleus_has_base(&current.nucleus, VowelBase::U) => Action::Horn,
             'w' if nucleus_has_base(&current.nucleus, VowelBase::A) => Action::Breve,
             'w' => Action::Horn,
             'd' if current

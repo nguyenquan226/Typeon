@@ -267,3 +267,134 @@ fn explicit_tone_removal_keeps_untoned_checked_syllable_on_commit() {
     let mut plain = Engine::new(EngineConfig::default());
     assert_eq!(type_and_commit(&mut plain, "dduowc"), "dduowc");
 }
+
+#[test]
+fn telex_oa_breve_words_work_and_preserve_ua_horn() {
+    for (input, expected) in [
+        ("hoawcj", "hoặc"),
+        ("hoacwj", "hoặc"),
+        ("xoawn", "xoăn"),
+        ("xoanw", "xoăn"),
+        ("xoawns", "xoắn"),
+        ("thoawts", "thoắt"),
+        ("ngoawtj", "ngoặt"),
+        ("ngoawcj", "ngoặc"),
+        ("hoawngf", "hoằng"),
+        ("loawts", "loắt"),
+        ("HOAWCJ", "HOẶC"),
+        // Preserve `ua` + `w` -> `ưa` horn typing.
+        ("muaw", "mưa"),
+        ("cuwar", "cửa"),
+        ("giuawx", "giữa"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: InputMethodKind::Telex,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, input),
+            expected,
+            "unexpected Telex result for {input:?}"
+        );
+    }
+}
+
+#[test]
+fn qu_horn_words_work_in_telex_and_vni() {
+    for (input, expected) in [
+        ("quow", "quơ"),
+        ("quowr", "quở"),
+        ("quows", "quớ"),
+        ("quowf", "quờ"),
+        ("quowj", "quợ"),
+        ("QUOWR", "QUỞ"),
+        ("quoww", "quow"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: InputMethodKind::Telex,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, input),
+            expected,
+            "unexpected Telex qu+horn result for {input:?}"
+        );
+    }
+
+    for (input, expected) in [
+        ("quo7", "quơ"),
+        ("quo73", "quở"),
+        ("quo71", "quớ"),
+        ("QUO73", "QUỞ"),
+        ("quo77", "quo7"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: InputMethodKind::Vni,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, input),
+            expected,
+            "unexpected VNI qu+horn result for {input:?}"
+        );
+    }
+}
+
+#[test]
+fn qu_gi_and_oon_rimes_validate_without_widening_other_onsets() {
+    for (method, input, expected) in [
+        (InputMethodKind::Telex, "quynhf", "quỳnh"),
+        (InputMethodKind::Telex, "quynhs", "quýnh"),
+        (InputMethodKind::Telex, "quyts", "quýt"),
+        (InputMethodKind::Telex, "quytj", "quỵt"),
+        (InputMethodKind::Telex, "quychj", "quỵch"),
+        (InputMethodKind::Telex, "quyur", "quỷu"),
+        (InputMethodKind::Telex, "gieengs", "giếng"),
+        (InputMethodKind::Telex, "gieeng", "giêng"),
+        (InputMethodKind::Telex, "gieengf", "giềng"),
+        (InputMethodKind::Telex, "gieecs", "giếc"),
+        (InputMethodKind::Telex, "giengse", "giếng"),
+        (InputMethodKind::Telex, "gooonfg", "goòng"),
+        (InputMethodKind::Telex, "booongs", "boóng"),
+        (InputMethodKind::Vni, "quynh2", "quỳnh"),
+        (InputMethodKind::Vni, "quyt1", "quýt"),
+        (InputMethodKind::Vni, "quyt5", "quỵt"),
+        (InputMethodKind::Vni, "quych5", "quỵch"),
+        (InputMethodKind::Vni, "gie61ng", "giếng"),
+        (InputMethodKind::Vni, "gie6ng", "giêng"),
+        (InputMethodKind::Vni, "gie61c", "giếc"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, input),
+            expected,
+            "expected valid Vietnamese word for ({method:?}, {input:?})"
+        );
+    }
+
+    // Ensure onset-scoped rimes do NOT accept invalid non-qu/non-gi words.
+    for invalid in ["bynhf", "lyts", "beengs", "meecs"] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: InputMethodKind::Telex,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, invalid),
+            invalid,
+            "invalid syllable {invalid:?} should still restore to raw keystrokes"
+        );
+    }
+}
