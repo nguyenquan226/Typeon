@@ -171,3 +171,45 @@ fn backspace_handles_stroked_d_and_cancelled_tone() {
     assert_eq!(r2, EngineResult::PassThrough);
     assert_eq!(screen, "a");
 }
+
+#[test]
+fn backspace_on_qu_syllable_drops_orphaned_tone_instead_of_restoring_raw() {
+    // Telex: "quas" -> "quá", Backspace should yield "qu" (not restore raw "qus").
+    let mut telex = Engine::new(EngineConfig::default());
+    let mut screen = String::new();
+    type_str(&mut telex, &mut screen, "quas");
+    assert_eq!(screen, "quá");
+
+    let r1 = apply_key(&mut telex, &mut screen, KeyInput::Backspace);
+    assert_eq!(r1, EngineResult::PassThrough);
+    assert_eq!(screen, "qu");
+
+    type_str(&mut telex, &mut screen, "af");
+    assert_eq!(screen, "quà");
+
+    // Telex: "quowr" -> "quở", Backspace should yield "qu" cleanly.
+    telex.reset();
+    screen.clear();
+    type_str(&mut telex, &mut screen, "quowr");
+    assert_eq!(screen, "quở");
+
+    let r2 = apply_key(&mut telex, &mut screen, KeyInput::Backspace);
+    assert_eq!(r2, EngineResult::PassThrough);
+    assert_eq!(screen, "qu");
+
+    // VNI: "qua1" -> "quá", Backspace should yield "qu" (not "qu1").
+    let mut vni = Engine::new(EngineConfig {
+        input_method: ime_engine::InputMethodKind::Vni,
+        ..EngineConfig::default()
+    });
+    screen.clear();
+    type_str(&mut vni, &mut screen, "qua1");
+    assert_eq!(screen, "quá");
+
+    let r3 = apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(r3, EngineResult::PassThrough);
+    assert_eq!(screen, "qu");
+
+    type_str(&mut vni, &mut screen, "a2");
+    assert_eq!(screen, "quà");
+}

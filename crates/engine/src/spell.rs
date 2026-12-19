@@ -317,6 +317,14 @@ fn onset_compatible_with_vowel(onset: &str, first_vowel: char, nucleus: &str) ->
 }
 
 fn is_complete_rime(onset: &str, rime: &str) -> bool {
+    // The onset already includes the initial vowel of these rimes.
+    if matches!(
+        (onset, rime),
+        ("qu", "ych" | "yn" | "ynh" | "yp" | "yt" | "yu") | ("gi", "êc" | "êng")
+    ) {
+        return true;
+    }
+
     if rime == "uơ" {
         return matches!(onset, "th" | "h" | "kh");
     }
@@ -364,7 +372,7 @@ fn is_incomplete_rime(rime: &str) -> bool {
     matches!(
         rime,
         // Diacritic nuclei waiting for a mandatory coda
-        "ă" | "â" | "iê" | "yê" | "uô" | "ươ" | "uâ" | "uă" | "oă" | "uyê" | "oo" | "uơ"
+        "ă" | "â" | "iê" | "yê" | "uô" | "ươ" | "uâ" | "uă" | "oă" | "uyê" | "oo" | "oon" | "uơ"
         // Unmarked nuclei/rimes waiting for circumflex/horn/breve (free diacritic typing)
         | "ie" | "iec" | "iem" | "ien" | "ieng" | "iep" | "iet" | "ieu"
         | "ye" | "yem" | "yen" | "yeng" | "yet" | "yeu"

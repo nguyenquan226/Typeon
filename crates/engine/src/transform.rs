@@ -227,7 +227,9 @@ pub(crate) fn backspace_raw(raw: &str, method: &dyn InputMethod) -> String {
     };
 
     let mut drop_indices = removed_cell.raw_indices;
-    let has_remaining_vowel = parsed.cells.iter().any(|c| c.vowel().is_some());
+    let bare_qu = matches!(parsed.cells.as_slice(), [q, u]
+        if q.base == 'q' && u.base == 'u' && !u.has_vietnamese_mark());
+    let has_remaining_vowel = !bare_qu && parsed.cells.iter().any(|c| c.vowel().is_some());
     if !has_remaining_vowel {
         drop_indices.extend(parsed.tone_raw_indices);
     }
@@ -356,6 +358,9 @@ fn apply_horn(cells: &mut Vec<LetterCell>, key: char, raw_idx: usize, locks: &mu
     // Check for an adjacent `u` + `o` vowel pair first (`uo` + horn -> `ươ`).
     let mut pair_start = None;
     for (idx, pair) in cells.windows(2).enumerate() {
+        if idx == 1 && cells.first().is_some_and(|c| c.base == 'q') {
+            continue;
+        }
         let first = pair.first().and_then(LetterCell::vowel);
         let second = pair.get(1).and_then(LetterCell::vowel);
         if first == Some(VowelBase::U) && second == Some(VowelBase::O) {
