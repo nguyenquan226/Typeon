@@ -9,7 +9,7 @@
 mod hotkey;
 pub mod macros;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use ime_engine::{
     Edit, Engine, EngineConfig, EngineResult, InputMethodKind, KeyInput, ToneStyle, compute_edit,
@@ -62,7 +62,11 @@ pub enum SessionKey {
     Enter,
     /// Tab key.
     Tab,
-    /// Cursor navigation or non-character editing key (arrows, Home, End, Delete, Escape, etc.).
+    /// Left arrow key (moves caret one character leftward when unmodified).
+    Left,
+    /// Right arrow key (moves caret one character rightward when unmodified).
+    Right,
+    /// Other navigation/editing keys (Up, Down, Home, End, PageUp, PageDown, Insert, Delete, Escape).
     Navigation,
     /// Left or right Control key.
     Ctrl,
@@ -196,6 +200,22 @@ pub struct SessionResponse {
     pub mode_changed: Option<InputMode>,
 }
 
+const MAX_HISTORY_ENTRIES: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HistoryEntry {
+    Word { raw: String, display: String },
+    Literal(char),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SplitWord {
+    raw: String,
+    display: String,
+    /// Number of displayed characters to the left of the caret (`0..display.chars().count()`).
+    left_len: usize,
+}
+
 /// Stateful typing session coordinating [`Engine`], hotkeys, macros, per-word bypass,
 /// and per-app mode rules.
 #[derive(Debug, Clone)]
@@ -208,6 +228,9 @@ pub struct Session {
     hotkey: HotkeyDetector,
     english_word: String,
     bypass_word: bool,
+    before_caret: VecDeque<HistoryEntry>,
+    after_caret: Vec<HistoryEntry>,
+    split_word: Option<SplitWord>,
 }
 
 impl Session {
@@ -225,6 +248,9 @@ impl Session {
             hotkey: HotkeyDetector::default(),
             english_word: String::new(),
             bypass_word: false,
+            before_caret: VecDeque::new(),
+            after_caret: Vec::new(),
+            split_word: None,
         }
     }
 
@@ -252,6 +278,7 @@ impl Session {
     /// If the current word has already been transformed, returns an [`Edit`] restoring it to
     /// its raw keystrokes immediately.
     pub fn bypass_current_word(&mut self) -> Option<Edit> {
+        self.clear_history();
         self.bypass_word = true;
         self.english_word.clear();
         let edit = if self.engine.display() != self.engine.raw_keys() {
@@ -349,6 +376,7 @@ impl Session {
     }
 
     fn reset_word_state(&mut self) {
+        self.clear_history();
         self.engine.reset();
         self.english_word.clear();
         self.bypass_word = false;
@@ -413,6 +441,7 @@ impl Session {
 
         // Handle English mode (optional macro expansion when enabled and not excluded).
         if self.effective_mode() == InputMode::English {
+            self.clear_history();
             self.engine.reset();
             self.bypass_word = false;
             let output = self.handle_english_mode_key(key);
@@ -425,7 +454,11 @@ impl Session {
         // Handle temporary 1-word bypass (FR-16).
         if self.bypass_word {
             match key {
-                SessionKey::Enter | SessionKey::Tab | SessionKey::Navigation => {
+                SessionKey::Enter
+                | SessionKey::Tab
+                | SessionKey::Navigation
+                | SessionKey::Left
+                | SessionKey::Right => {
                     self.bypass_word = false;
                 }
                 SessionKey::Char(ch) if !self.is_word_char(ch) => {
@@ -440,8 +473,24 @@ impl Session {
         }
 
         let output = match key {
-            SessionKey::Backspace => map_engine_result(self.engine.process(KeyInput::Backspace)),
-            SessionKey::Enter | SessionKey::Tab => self.commit_vietnamese_word(),
+            SessionKey::Backspace => self.backspace(),
+            SessionKey::Left | SessionKey::Right if modifiers.shift => {
+                self.reset_word_state();
+                SessionOutput::PassThrough
+            }
+            SessionKey::Left => {
+                self.move_left();
+                SessionOutput::PassThrough
+            }
+            SessionKey::Right => {
+                self.move_right();
+                SessionOutput::PassThrough
+            }
+            SessionKey::Enter | SessionKey::Tab => {
+                let output = self.commit_vietnamese_word(None);
+                self.clear_history();
+                output
+            }
             SessionKey::Navigation => {
                 self.reset_word_state();
                 SessionOutput::PassThrough
@@ -453,9 +502,12 @@ impl Session {
             | SessionKey::Other => SessionOutput::PassThrough,
             SessionKey::Char(ch) => {
                 if self.is_word_char(ch) {
+                    if self.split_word.is_some() {
+                        self.clear_history();
+                    }
                     map_engine_result(self.engine.process(KeyInput::Char(ch)))
                 } else {
-                    self.commit_vietnamese_word()
+                    self.commit_vietnamese_word(Some(ch))
                 }
             }
         };
@@ -466,17 +518,180 @@ impl Session {
         }
     }
 
-    fn commit_vietnamese_word(&mut self) -> SessionOutput {
-        if self.config.macro_enabled && !self.engine.display().is_empty() {
-            let typed = self.engine.display().to_string();
-            if let Some(expanded) = self.config.macros.expand(&typed) {
-                let edit = compute_edit(&typed, &expanded);
-                self.engine.reset();
-                return SessionOutput::CommitAndPass { edit };
+    fn clear_history(&mut self) {
+        self.before_caret.clear();
+        self.after_caret.clear();
+        self.split_word = None;
+    }
+
+    fn push_before(&mut self, entry: HistoryEntry) {
+        while self.before_caret.len() >= MAX_HISTORY_ENTRIES {
+            self.before_caret.pop_front();
+        }
+        self.before_caret.push_back(entry);
+    }
+
+    fn try_restore_word(&mut self, raw: &str, expected_display: &str) -> bool {
+        let mut restored = Engine::new(self.config.engine.clone());
+        for ch in raw.chars() {
+            restored.process(KeyInput::Char(ch));
+        }
+        if restored.display() == expected_display {
+            self.engine = restored;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn try_activate_word_at_caret(&mut self) {
+        if self.engine.display().is_empty()
+            && self.split_word.is_none()
+            && matches!(self.before_caret.back(), Some(HistoryEntry::Word { .. }))
+            && let Some(HistoryEntry::Word { raw, display }) = self.before_caret.pop_back()
+            && !self.try_restore_word(&raw, &display)
+        {
+            self.clear_history();
+        }
+    }
+
+    fn backspace(&mut self) -> SessionOutput {
+        if self.split_word.is_some() {
+            self.clear_history();
+            return SessionOutput::PassThrough;
+        }
+        if !self.engine.display().is_empty() {
+            return map_engine_result(self.engine.process(KeyInput::Backspace));
+        }
+        match self.before_caret.pop_back() {
+            Some(HistoryEntry::Literal(_)) => self.try_activate_word_at_caret(),
+            Some(HistoryEntry::Word { raw, display }) => {
+                if self.try_restore_word(&raw, &display) {
+                    return map_engine_result(self.engine.process(KeyInput::Backspace));
+                }
+                self.clear_history();
             }
+            None => self.clear_history(),
+        }
+        SessionOutput::PassThrough
+    }
+
+    fn move_left(&mut self) {
+        if !self.engine.display().is_empty() {
+            let raw = self.engine.raw_keys().to_string();
+            let display = self.engine.display().to_string();
+            let left_len = display.chars().count().saturating_sub(1);
+            self.engine.reset();
+            self.split_word = Some(SplitWord {
+                raw,
+                display,
+                left_len,
+            });
+            return;
+        }
+        if let Some(mut sw) = self.split_word.take() {
+            if sw.left_len > 0 {
+                sw.left_len -= 1;
+                self.split_word = Some(sw);
+                return;
+            }
+            self.after_caret.push(HistoryEntry::Word {
+                raw: sw.raw,
+                display: sw.display,
+            });
+        }
+        match self.before_caret.pop_back() {
+            Some(HistoryEntry::Literal(c)) => {
+                self.after_caret.push(HistoryEntry::Literal(c));
+                self.try_activate_word_at_caret();
+            }
+            Some(HistoryEntry::Word { raw, display }) => {
+                let left_len = display.chars().count().saturating_sub(1);
+                self.split_word = Some(SplitWord {
+                    raw,
+                    display,
+                    left_len,
+                });
+            }
+            None => self.clear_history(),
+        }
+    }
+
+    fn move_right(&mut self) {
+        if let Some(mut sw) = self.split_word.take() {
+            sw.left_len += 1;
+            if sw.left_len >= sw.display.chars().count() {
+                if !self.try_restore_word(&sw.raw, &sw.display) {
+                    self.clear_history();
+                }
+            } else {
+                self.split_word = Some(sw);
+            }
+            return;
+        }
+        if !self.engine.display().is_empty() {
+            let raw = self.engine.raw_keys().to_string();
+            let display = self.engine.display().to_string();
+            self.engine.reset();
+            self.push_before(HistoryEntry::Word { raw, display });
+        }
+        match self.after_caret.pop() {
+            Some(HistoryEntry::Literal(c)) => self.push_before(HistoryEntry::Literal(c)),
+            Some(HistoryEntry::Word { raw, display }) => {
+                if display.chars().count() <= 1 {
+                    if !self.try_restore_word(&raw, &display) {
+                        self.clear_history();
+                    }
+                } else {
+                    self.split_word = Some(SplitWord {
+                        raw,
+                        display,
+                        left_len: 1,
+                    });
+                }
+            }
+            None => self.clear_history(),
+        }
+    }
+
+    fn commit_vietnamese_word(&mut self, boundary: Option<char>) -> SessionOutput {
+        if self.split_word.is_some() {
+            self.clear_history();
+            return SessionOutput::PassThrough;
+        }
+        let raw = self.engine.raw_keys().to_string();
+        let display = self.engine.display().to_string();
+        if self.config.macro_enabled
+            && !display.is_empty()
+            && let Some(expanded) = self.config.macros.expand(&display)
+        {
+            let edit = compute_edit(&display, &expanded);
+            self.engine.reset();
+            if let Some(ch) = boundary {
+                if expanded.contains('\n') || expanded.chars().count() > MAX_HISTORY_ENTRIES {
+                    self.clear_history();
+                } else {
+                    for c in expanded.chars() {
+                        self.push_before(HistoryEntry::Literal(c));
+                    }
+                    self.push_before(HistoryEntry::Literal(ch));
+                }
+            }
+            return SessionOutput::CommitAndPass { edit };
         }
 
-        match self.engine.commit() {
+        let edit = self.engine.commit();
+        if let Some(ch) = boundary {
+            if edit.is_some() {
+                for c in raw.chars() {
+                    self.push_before(HistoryEntry::Literal(c));
+                }
+            } else if !display.is_empty() {
+                self.push_before(HistoryEntry::Word { raw, display });
+            }
+            self.push_before(HistoryEntry::Literal(ch));
+        }
+        match edit {
             Some(edit) => SessionOutput::CommitAndPass { edit },
             None => SessionOutput::PassThrough,
         }
@@ -512,7 +727,7 @@ impl Session {
                 self.english_word.clear();
                 output
             }
-            SessionKey::Navigation => {
+            SessionKey::Navigation | SessionKey::Left | SessionKey::Right => {
                 self.english_word.clear();
                 SessionOutput::PassThrough
             }
@@ -554,6 +769,7 @@ impl Session {
     /// Toggles the active mode between Vietnamese and English for the current window/global
     /// state, unless locked by a password field or excluded app rule.
     pub fn toggle_mode(&mut self) -> Option<InputMode> {
+        self.clear_history();
         if self.is_mode_locked() {
             return None;
         }
@@ -573,6 +789,7 @@ impl Session {
 
     /// Switches the active input method (Telex or VNI) and resets the current syllable buffer.
     pub fn set_input_method(&mut self, method: InputMethodKind) {
+        self.clear_history();
         self.config.engine.input_method = method;
         self.engine = Engine::new(self.config.engine.clone());
         self.bypass_word = false;
@@ -580,6 +797,7 @@ impl Session {
 
     /// Switches the active tone placement rule (Old or New) and resets the current syllable buffer.
     pub fn set_tone_style(&mut self, style: ToneStyle) {
+        self.clear_history();
         self.config.engine.tone_style = style;
         self.engine = Engine::new(self.config.engine.clone());
         self.bypass_word = false;
@@ -587,6 +805,7 @@ impl Session {
 
     /// Enables or disables Vietnamese spell checking and invalid-word restoration.
     pub fn set_spell_check(&mut self, enabled: bool) {
+        self.clear_history();
         self.config.engine.spell_check = enabled;
         self.config.engine.restore_invalid = enabled;
         self.engine = Engine::new(self.config.engine.clone());

@@ -48,9 +48,13 @@ fn vk_to_session_key_maps_digits_control_navigation_and_modifiers() {
     assert_eq!(vk_to_session_key(0x0D, false, false), SessionKey::Enter);
     assert_eq!(vk_to_session_key(0x20, false, false), SessionKey::Char(' '));
 
-    // Navigation: Left (0x25), Home (0x24), Delete (0x2E)
+    // Directional arrows: Left (0x25), Right (0x27)
+    assert_eq!(vk_to_session_key(0x25, false, false), SessionKey::Left);
+    assert_eq!(vk_to_session_key(0x27, false, false), SessionKey::Right);
+
+    // Other Navigation: Up (0x26), Home (0x24), Delete (0x2E)
     assert_eq!(
-        vk_to_session_key(0x25, false, false),
+        vk_to_session_key(0x26, false, false),
         SessionKey::Navigation
     );
     assert_eq!(

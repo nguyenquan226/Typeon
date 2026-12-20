@@ -69,8 +69,12 @@ pub const fn vk_to_session_key(vk: u32, shift: bool, caps_lock: bool) -> Session
         0x20 => SessionKey::Char(' '), // VK_SPACE
 
         // Navigation & cursor-moving keys
+        0x25 => SessionKey::Left, // VK_LEFT
+        0x27 => SessionKey::Right, // VK_RIGHT
         0x1B // VK_ESCAPE
-        | 0x21..=0x28 // VK_PRIOR..VK_DOWN (PageUp, PageDown, End, Home, Left, Up, Right, Down)
+        | 0x21..=0x24 // PageUp, PageDown, End, Home
+        | 0x26 // VK_UP
+        | 0x28 // VK_DOWN
         | 0x2D // VK_INSERT
         | 0x2E // VK_DELETE
         => SessionKey::Navigation,
