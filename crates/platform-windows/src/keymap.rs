@@ -53,6 +53,15 @@ pub const fn vk_to_session_key(vk: u32, shift: bool, caps_lock: bool) -> Session
         0x38 => SessionKey::Char(if shift { '*' } else { '8' }),
         0x39 => SessionKey::Char(if shift { '(' } else { '9' }),
 
+        // Numpad digits and operators
+        0x60..=0x69 => SessionKey::Char((b'0' + (vk - 0x60) as u8) as char),
+        0x6A => SessionKey::Char('*'),
+        0x6B => SessionKey::Char('+'),
+        0x6C => SessionKey::Char(','),
+        0x6D => SessionKey::Char('-'),
+        0x6E => SessionKey::Char('.'),
+        0x6F => SessionKey::Char('/'),
+
         // Control & whitespace keys
         0x08 => SessionKey::Backspace, // VK_BACK
         0x09 => SessionKey::Tab,       // VK_TAB
@@ -84,6 +93,8 @@ pub const fn vk_to_session_key(vk: u32, shift: bool, caps_lock: bool) -> Session
         0xDC => SessionKey::Char(if shift { '|' } else { '\\' }), // VK_OEM_5
         0xDD => SessionKey::Char(if shift { '}' } else { ']' }),  // VK_OEM_6
         0xDE => SessionKey::Char(if shift { '"' } else { '\'' }), // VK_OEM_7
+
+        0xE2 => SessionKey::Char(if shift { '|' } else { '\\' }), // VK_OEM_102
 
         _ => SessionKey::Other,
     }

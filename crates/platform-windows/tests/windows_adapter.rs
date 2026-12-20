@@ -10,8 +10,9 @@ use ime_platform_windows::inject::{
     InjectEvent, TrailingKey, build_bypass_restore_events, build_clipboard_paste_events,
     build_clipboard_paste_events_with_shift, build_commit_events_with_shift,
     build_commit_events_with_strategy, build_edit_events, build_edit_events_with_strategy,
-    is_extended_inject_event, normalize_clipboard_newlines, prefers_split_injection,
-    split_commit_events, split_commit_events_with_shift,
+    can_preserve_clipboard_formats, is_extended_inject_event, normalize_clipboard_newlines,
+    prefers_split_injection, should_restore_clipboard, split_commit_events,
+    split_commit_events_with_shift,
 };
 use ime_platform_windows::keymap::{
     INJECTED_EXTRA_INFO, VK_OEM_3, is_self_injected, is_word_bypass_hotkey, vk_to_session_key,
@@ -860,4 +861,110 @@ fn simulated_vk_stream_covers_both_telex_and_vni_with_shift_and_capslock() {
     .collect();
     let (vni_out, _) = run_stream(InputMethodKind::Vni, OutputStrategy::Backspace, &vni_keys);
     assert_eq!(vni_out, "QUỲNH GIẾNG ");
+}
+
+#[test]
+fn vk_to_session_key_maps_numpad_digits_operators_and_oem_102() {
+    for d in 0u32..=9 {
+        let expected = char::from_digit(d, 10).unwrap_or('0');
+        assert_eq!(
+            vk_to_session_key(0x60 + d, false, false),
+            SessionKey::Char(expected),
+            "VK_NUMPAD{d} should map to Char({expected:?})"
+        );
+    }
+    assert_eq!(vk_to_session_key(0x6A, false, false), SessionKey::Char('*'));
+    assert_eq!(vk_to_session_key(0x6B, false, false), SessionKey::Char('+'));
+    assert_eq!(vk_to_session_key(0x6C, false, false), SessionKey::Char(','));
+    assert_eq!(vk_to_session_key(0x6D, false, false), SessionKey::Char('-'));
+    assert_eq!(vk_to_session_key(0x6E, false, false), SessionKey::Char('.'));
+    assert_eq!(vk_to_session_key(0x6F, false, false), SessionKey::Char('/'));
+    assert_eq!(
+        vk_to_session_key(0xE2, false, false),
+        SessionKey::Char('\\')
+    );
+    assert_eq!(vk_to_session_key(0xE2, true, false), SessionKey::Char('|'));
+}
+
+#[test]
+fn simulated_vk_stream_handles_numpad_without_corrupting_telex_or_vni() {
+    let run_vks = |method: InputMethodKind, vks: &[u32]| -> String {
+        let mut session = Session::new(SessionConfig {
+            engine: EngineConfig {
+                input_method: method,
+                ..EngineConfig::default()
+            },
+            ..SessionConfig::default()
+        });
+        let mut screen = String::new();
+        for &vk in vks {
+            let key = vk_to_session_key(vk, false, false);
+            let resp = session.handle_event(SessionEvent::Key {
+                key,
+                state: KeyState::Down,
+                modifiers: Modifiers::default(),
+            });
+            match resp.output {
+                SessionOutput::PassThrough => {
+                    if let SessionKey::Char(ch) = key {
+                        screen.push(ch);
+                    }
+                }
+                SessionOutput::Replace(edit) => {
+                    for _ in 0..edit.backspaces {
+                        screen.pop();
+                    }
+                    screen.push_str(&edit.insert);
+                }
+                SessionOutput::CommitAndPass { edit } => {
+                    for _ in 0..edit.backspaces {
+                        screen.pop();
+                    }
+                    screen.push_str(&edit.insert);
+                    if let SessionKey::Char(ch) = key {
+                        screen.push(ch);
+                    }
+                }
+                SessionOutput::Consume => {}
+            }
+        }
+        screen
+    };
+
+    // Telex: `a` + Numpad 1 + `s` -> "a1s" (never deletes '1' to make "aá").
+    assert_eq!(run_vks(InputMethodKind::Telex, &[0x41, 0x61, 0x53]), "a1s");
+    // Telex: `a` + Numpad '+' + `s` -> "a+s".
+    assert_eq!(run_vks(InputMethodKind::Telex, &[0x41, 0x6B, 0x53]), "a+s");
+    // Telex: incomplete `viee` + Numpad 1 -> restores "viee" then appends '1'.
+    assert_eq!(
+        run_vks(InputMethodKind::Telex, &[0x56, 0x49, 0x45, 0x45, 0x61]),
+        "viee1"
+    );
+
+    // VNI: `a` + Numpad 1 + top-row 2 -> "à" (stays synchronized; never leaves "aà").
+    assert_eq!(run_vks(InputMethodKind::Vni, &[0x41, 0x61, 0x32]), "à");
+    // VNI: `a` + Numpad '+' + top-row 1 -> "a+1" (operator breaks word cleanly).
+    assert_eq!(run_vks(InputMethodKind::Vni, &[0x41, 0x6B, 0x31]), "a+1");
+    // VNI: `a` + Numpad '.' + top-row 1 -> "a.1".
+    assert_eq!(run_vks(InputMethodKind::Vni, &[0x41, 0x6E, 0x31]), "a.1");
+}
+
+#[test]
+fn clipboard_format_and_sequence_guards_protect_user_clipboard() {
+    // Empty or plain-text-only formats can be safely saved and restored.
+    assert!(can_preserve_clipboard_formats(&[]));
+    assert!(can_preserve_clipboard_formats(&[13])); // CF_UNICODETEXT
+    assert!(can_preserve_clipboard_formats(&[1, 7, 13, 16])); // CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT, CF_LOCALE
+
+    // Non-text formats (screenshots, DIBs, copied files, HTML/RTF) must NOT be destroyed.
+    assert!(!can_preserve_clipboard_formats(&[2])); // CF_BITMAP
+    assert!(!can_preserve_clipboard_formats(&[13, 8])); // CF_UNICODETEXT + CF_DIB
+    assert!(!can_preserve_clipboard_formats(&[17])); // CF_DIBV5
+    assert!(!can_preserve_clipboard_formats(&[15])); // CF_HDROP (files)
+    assert!(!can_preserve_clipboard_formats(&[13, 0xC001])); // registered HTML/RTF format
+
+    // Delayed restoration only proceeds when clipboard sequence number is unchanged and non-zero.
+    assert!(should_restore_clipboard(42, 42));
+    assert!(!should_restore_clipboard(42, 43));
+    assert!(!should_restore_clipboard(0, 0));
 }
