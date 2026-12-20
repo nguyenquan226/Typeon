@@ -13,10 +13,82 @@ pub const fn style_has_password_flag(style: u32) -> bool {
     (style & ES_PASSWORD_STYLE) != 0
 }
 
+use ime_core::WindowContext;
+
+/// Tracks the latest focus target and the context already delivered to the session.
+#[derive(Debug, Clone, Default)]
+pub struct FocusTracker {
+    generation: u64,
+    active_hwnd_raw: isize,
+    active_process_name: String,
+    active_is_password: bool,
+}
+impl FocusTracker {
+    /// Starts with no known foreground window.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Returns the process last reported to the session.
+    #[must_use]
+    pub fn current_process_name(&self) -> &str {
+        &self.active_process_name
+    }
+    /// Returns the generation accepted for probe results.
+    #[must_use]
+    pub fn current_generation(&self) -> u64 {
+        self.generation
+    }
+    /// Starts a new foreground context pending password detection.
+    pub fn on_foreground(&mut self, hwnd_raw: isize, process_name: String) -> (u64, WindowContext) {
+        self.generation = self.generation.wrapping_add(1);
+        self.active_hwnd_raw = hwnd_raw;
+        self.active_process_name = process_name.clone();
+        self.active_is_password = false;
+        (
+            self.generation,
+            WindowContext {
+                process_name,
+                is_password: false,
+            },
+        )
+    }
+    /// Invalidates older targets without changing the session context.
+    pub fn on_object_focus(&mut self, hwnd_raw: isize, process_name: String) -> u64 {
+        if hwnd_raw != self.active_hwnd_raw
+            || !process_name.eq_ignore_ascii_case(&self.active_process_name)
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.active_hwnd_raw = hwnd_raw;
+        }
+        self.generation
+    }
+    /// Returns only current results that change the session context.
+    pub fn on_probe_result(
+        &mut self,
+        generation: u64,
+        process_name: String,
+        is_password: bool,
+    ) -> Option<WindowContext> {
+        if generation != self.generation
+            || (process_name.eq_ignore_ascii_case(&self.active_process_name)
+                && is_password == self.active_is_password)
+        {
+            return None;
+        }
+        self.active_process_name = process_name.clone();
+        self.active_is_password = is_password;
+        Some(WindowContext {
+            process_name,
+            is_password,
+        })
+    }
+}
+
 #[cfg(windows)]
 mod win32 {
     use core::mem::size_of;
-    use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
 
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -85,33 +157,64 @@ mod win32 {
         res.0 != 0 && password_char != 0
     }
 
+    #[derive(Default)]
+    struct PendingProbe {
+        latest: Option<(u64, isize, String)>,
+        closed: bool,
+    }
+    type ProbeSlot = Arc<(Mutex<PendingProbe>, Condvar)>;
+
     /// Background worker that probes focus targets asynchronously and reports results via callback.
     pub struct PasswordProbeWorker {
-        tx: SyncSender<(isize, String)>,
+        slot: ProbeSlot,
     }
 
     impl PasswordProbeWorker {
         /// Spawns the dedicated probe thread.
         pub fn spawn<F>(mut on_result: F) -> Self
         where
-            F: FnMut(String, bool) + Send + 'static,
+            F: FnMut(u64, String, bool) + Send + 'static,
         {
-            let (tx, rx) = sync_channel::<(isize, String)>(8);
+            let slot: ProbeSlot = Arc::default();
+            let worker = Arc::clone(&slot);
             let _ = thread::Builder::new()
                 .name("typeon-pw-probe".to_string())
                 .spawn(move || {
-                    while let Ok((hwnd_raw, process_name)) = rx.recv() {
+                    loop {
+                        let (lock, ready) = &*worker;
+                        let Ok(pending) = lock.lock() else { return };
+                        let Ok(mut pending) =
+                            ready.wait_while(pending, |item| item.latest.is_none() && !item.closed)
+                        else {
+                            return;
+                        };
+                        let Some((generation, hwnd_raw, process_name)) = pending.latest.take()
+                        else {
+                            return;
+                        };
+                        drop(pending);
                         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
                         let is_pw = probe_hwnd_is_password(hwnd);
-                        on_result(process_name, is_pw);
+                        on_result(generation, process_name, is_pw);
                     }
                 });
-            Self { tx }
+            Self { slot }
         }
-
-        /// Non-blocking submission from a WinEvent callback; drops excess events if busy.
-        pub fn submit(&self, hwnd: HWND, process_name: String) {
-            let _ = self.tx.try_send((hwnd.0 as isize, process_name));
+        /// Replaces any pending probe with the latest focus target.
+        pub fn submit(&self, generation: u64, hwnd: HWND, process_name: String) {
+            if let Ok(mut pending) = self.slot.0.lock() {
+                pending.latest = Some((generation, hwnd.0 as isize, process_name));
+                self.slot.1.notify_one();
+            }
+        }
+    }
+    impl Drop for PasswordProbeWorker {
+        fn drop(&mut self) {
+            if let Ok(mut pending) = self.slot.0.lock() {
+                pending.closed = true;
+                pending.latest = None;
+                self.slot.1.notify_one();
+            }
         }
     }
 }
