@@ -379,3 +379,265 @@ fn manual_toggle_overrides_app_rule_default_mode_for_both_telex_and_vni() {
         assert_eq!(session.effective_mode(), InputMode::English);
     }
 }
+
+/// Simple cursor-aware text buffer simulator for testing 4A/4B re-editing flows.
+struct SimulatedEditor {
+    chars: Vec<char>,
+    caret: usize,
+}
+
+impl SimulatedEditor {
+    fn new() -> Self {
+        Self {
+            chars: Vec::new(),
+            caret: 0,
+        }
+    }
+
+    fn text(&self) -> String {
+        self.chars.iter().collect()
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        for ch in s.chars() {
+            self.chars.insert(self.caret, ch);
+            self.caret += 1;
+        }
+    }
+
+    fn backspace(&mut self, count: usize) {
+        for _ in 0..count {
+            if self.caret > 0 {
+                self.caret -= 1;
+                self.chars.remove(self.caret);
+            }
+        }
+    }
+
+    fn send_key(&mut self, session: &mut Session, key: SessionKey, modifiers: Modifiers) {
+        let resp = session.handle_event(key_down(key, modifiers));
+        match resp.output {
+            SessionOutput::PassThrough => match key {
+                SessionKey::Char(ch) => {
+                    if !modifiers.ctrl && !modifiers.alt && !modifiers.win {
+                        self.insert_str(&ch.to_string());
+                    }
+                }
+                SessionKey::Backspace => self.backspace(1),
+                SessionKey::Left => {
+                    if self.caret > 0 {
+                        self.caret -= 1;
+                    }
+                }
+                SessionKey::Right => {
+                    if self.caret < self.chars.len() {
+                        self.caret += 1;
+                    }
+                }
+                SessionKey::Enter => self.insert_str("\n"),
+                SessionKey::Tab => self.insert_str("\t"),
+                _ => {}
+            },
+            SessionOutput::Replace(edit) => {
+                self.backspace(edit.backspaces);
+                self.insert_str(&edit.insert);
+            }
+            SessionOutput::CommitAndPass { edit } => {
+                self.backspace(edit.backspaces);
+                self.insert_str(&edit.insert);
+                match key {
+                    SessionKey::Char(ch) => self.insert_str(&ch.to_string()),
+                    SessionKey::Enter => self.insert_str("\n"),
+                    SessionKey::Tab => self.insert_str("\t"),
+                    _ => {}
+                }
+            }
+            SessionOutput::Consume => {}
+        }
+    }
+
+    fn type_text(&mut self, session: &mut Session, s: &str) {
+        for ch in s.chars() {
+            self.send_key(session, SessionKey::Char(ch), Modifiers::default());
+        }
+    }
+}
+
+#[test]
+fn reedit_committed_word_via_backspace_works_in_both_vni_and_telex() {
+    // VNI: `a2` ("à") + Space + Backspace + `1` -> "á"
+    let mut vni = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Vni,
+            ..EngineConfig::default()
+        },
+        ..SessionConfig::default()
+    });
+    let mut ed = SimulatedEditor::new();
+    ed.type_text(&mut vni, "a2 ");
+    assert_eq!(ed.text(), "à ");
+    ed.send_key(&mut vni, SessionKey::Backspace, Modifiers::default());
+    assert_eq!(ed.text(), "à");
+    ed.type_text(&mut vni, "1");
+    assert_eq!(ed.text(), "á");
+
+    // VNI: multiple spaces + punctuation + matching Backspaces -> restores word cleanly.
+    let mut vni2 = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Vni,
+            ..EngineConfig::default()
+        },
+        ..SessionConfig::default()
+    });
+    let mut ed2 = SimulatedEditor::new();
+    ed2.type_text(&mut vni2, "tie62ng, ");
+    assert_eq!(ed2.text(), "tiềng, ");
+    ed2.send_key(&mut vni2, SessionKey::Backspace, Modifiers::default());
+    ed2.send_key(&mut vni2, SessionKey::Backspace, Modifiers::default());
+    assert_eq!(ed2.text(), "tiềng");
+    ed2.type_text(&mut vni2, "1");
+    assert_eq!(ed2.text(), "tiếng");
+
+    // Telex: `af` ("à") + Space + Backspace + `s` -> "á", and `z` removes tone -> "a".
+    let mut telex = Session::new(SessionConfig::default());
+    let mut ed3 = SimulatedEditor::new();
+    ed3.type_text(&mut telex, "af ");
+    assert_eq!(ed3.text(), "à ");
+    ed3.send_key(&mut telex, SessionKey::Backspace, Modifiers::default());
+    ed3.type_text(&mut telex, "s");
+    assert_eq!(ed3.text(), "á");
+    ed3.type_text(&mut telex, " ");
+    ed3.send_key(&mut telex, SessionKey::Backspace, Modifiers::default());
+    ed3.type_text(&mut telex, "z");
+    assert_eq!(ed3.text(), "a");
+}
+
+#[test]
+fn reedit_committed_word_via_left_and_right_arrows_in_both_vni_and_telex() {
+    // VNI user-reported repro: `a2` ("à") + Space + Left + `1` -> "á "
+    let mut vni = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Vni,
+            ..EngineConfig::default()
+        },
+        ..SessionConfig::default()
+    });
+    let mut ed = SimulatedEditor::new();
+    ed.type_text(&mut vni, "a2 ");
+    assert_eq!(ed.text(), "à ");
+    ed.send_key(&mut vni, SessionKey::Left, Modifiers::default());
+    ed.type_text(&mut vni, "1");
+    assert_eq!(ed.text(), "á ");
+    // Moving Right back across the space keeps caret and buffer synchronized.
+    ed.send_key(&mut vni, SessionKey::Right, Modifiers::default());
+    ed.type_text(&mut vni, "ban1");
+    assert_eq!(ed.text(), "á bán");
+
+    // VNI: `a2` -> Left -> Right -> `1` -> "á"
+    let mut vni2 = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Vni,
+            ..EngineConfig::default()
+        },
+        ..SessionConfig::default()
+    });
+    let mut ed2 = SimulatedEditor::new();
+    ed2.type_text(&mut vni2, "a2");
+    ed2.send_key(&mut vni2, SessionKey::Left, Modifiers::default());
+    ed2.send_key(&mut vni2, SessionKey::Right, Modifiers::default());
+    ed2.type_text(&mut vni2, "1");
+    assert_eq!(ed2.text(), "á");
+
+    // Telex: `af` ("à") + Space + Left + `s` -> "á "
+    let mut telex = Session::new(SessionConfig::default());
+    let mut ed3 = SimulatedEditor::new();
+    ed3.type_text(&mut telex, "af ");
+    ed3.send_key(&mut telex, SessionKey::Left, Modifiers::default());
+    ed3.type_text(&mut telex, "s");
+    assert_eq!(ed3.text(), "á ");
+
+    // Multi-word backward traversal in Telex: "tôi à " -> Left x3 to end of "tôi" -> `s` -> "tối à "
+    let mut telex2 = Session::new(SessionConfig::default());
+    let mut ed4 = SimulatedEditor::new();
+    ed4.type_text(&mut telex2, "tooi af ");
+    assert_eq!(ed4.text(), "tôi à ");
+    ed4.send_key(&mut telex2, SessionKey::Left, Modifiers::default()); // "tôi à| "
+    ed4.send_key(&mut telex2, SessionKey::Left, Modifiers::default()); // "tôi |à "
+    ed4.send_key(&mut telex2, SessionKey::Left, Modifiers::default()); // "tôi| à "
+    ed4.type_text(&mut telex2, "s");
+    assert_eq!(ed4.text(), "tối à ");
+}
+
+#[test]
+fn reedit_history_invalidates_conservatively_on_unsafe_or_unknown_boundaries() {
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+
+    // Shift+Left selects text and must invalidate history (no accidental replacement).
+    let mut s1 = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Vni,
+            ..EngineConfig::default()
+        },
+        ..SessionConfig::default()
+    });
+    let mut ed1 = SimulatedEditor::new();
+    ed1.type_text(&mut s1, "a2 ");
+    ed1.send_key(&mut s1, SessionKey::Left, shift);
+    ed1.type_text(&mut s1, "1");
+    assert_eq!(ed1.text(), "à1 ");
+
+    // MouseClick invalidates history.
+    let mut s2 = Session::new(SessionConfig::default());
+    let mut ed2 = SimulatedEditor::new();
+    ed2.type_text(&mut s2, "af ");
+    s2.handle_event(SessionEvent::MouseClick);
+    ed2.send_key(&mut s2, SessionKey::Backspace, Modifiers::default());
+    ed2.type_text(&mut s2, "s");
+    assert_eq!(ed2.text(), "às");
+
+    // Stepping Left past the start of tracked history invalidates history so Right does not drift.
+    let mut s3 = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Vni,
+            ..EngineConfig::default()
+        },
+        ..SessionConfig::default()
+    });
+    let mut ed3 = SimulatedEditor::new();
+    ed3.type_text(&mut s3, "a2");
+    ed3.send_key(&mut s3, SessionKey::Left, Modifiers::default()); // |à
+    ed3.send_key(&mut s3, SessionKey::Left, Modifiers::default()); // past start -> clears history
+    ed3.send_key(&mut s3, SessionKey::Right, Modifiers::default());
+    ed3.type_text(&mut s3, "1");
+    assert_eq!(ed3.text(), "à1");
+
+    // Restored English word ("data ") must NOT be re-edited as Vietnamese "dât" on Left/Backspace.
+    let mut s4 = Session::new(SessionConfig::default());
+    let mut ed4 = SimulatedEditor::new();
+    ed4.type_text(&mut s4, "data ");
+    assert_eq!(ed4.text(), "data ");
+    ed4.send_key(&mut s4, SessionKey::Backspace, Modifiers::default());
+    ed4.type_text(&mut s4, "s");
+    assert_eq!(ed4.text(), "datas");
+
+    // Password fields must NEVER record history.
+    let mut s5 = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Vni,
+            ..EngineConfig::default()
+        },
+        ..SessionConfig::default()
+    });
+    s5.handle_event(SessionEvent::FocusChanged(WindowContext {
+        process_name: "login.exe".to_string(),
+        is_password: true,
+    }));
+    let mut ed5 = SimulatedEditor::new();
+    ed5.type_text(&mut s5, "a2 ");
+    ed5.send_key(&mut s5, SessionKey::Backspace, Modifiers::default());
+    ed5.type_text(&mut s5, "1");
+    assert_eq!(ed5.text(), "a21");
+}
