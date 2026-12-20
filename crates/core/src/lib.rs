@@ -292,8 +292,8 @@ impl Session {
     /// Returns the effective V/E mode for the current window context according to priority rules:
     /// 1. Password field -> always English.
     /// 2. Excluded app -> always English.
-    /// 3. Explicit app rule -> rule's mode.
-    /// 4. Remembered mode for the app.
+    /// 3. Remembered manual mode for the app.
+    /// 4. Explicit app rule -> configured default mode.
     /// 5. Global default mode.
     #[must_use]
     pub fn effective_mode(&self) -> InputMode {
@@ -301,13 +301,8 @@ impl Session {
             return InputMode::English;
         }
 
-        if let Some(rule) = self.matching_rule() {
-            if rule.excluded {
-                return InputMode::English;
-            }
-            if let Some(mode) = rule.mode {
-                return mode;
-            }
+        if self.matching_rule().is_some_and(|r| r.excluded) {
+            return InputMode::English;
         }
 
         if !self.current_window.process_name.is_empty() {
@@ -315,6 +310,10 @@ impl Session {
             if let Some(&mode) = self.remembered_modes.get(&key) {
                 return mode;
             }
+        }
+
+        if let Some(mode) = self.matching_rule().and_then(|rule| rule.mode) {
+            return mode;
         }
 
         self.global_mode

@@ -305,3 +305,77 @@ fn session_runtime_config_switchers_reset_and_take_effect_immediately() {
     assert_eq!(session.toggle_mode(), Some(InputMode::English));
     assert_eq!(session.effective_mode(), InputMode::English);
 }
+
+#[test]
+fn manual_toggle_overrides_app_rule_default_mode_for_both_telex_and_vni() {
+    for (method, sample, expected_vn) in [
+        (InputMethodKind::Telex, "tieengs", "tiếng"),
+        (InputMethodKind::Vni, "tie61ng", "tiếng"),
+    ] {
+        let config = SessionConfig {
+            engine: EngineConfig {
+                input_method: method,
+                ..EngineConfig::default()
+            },
+            default_mode: InputMode::Vietnamese,
+            app_rules: vec![
+                AppRule {
+                    process_name: "Code.exe".to_string(),
+                    excluded: false,
+                    mode: Some(InputMode::English),
+                    output_strategy: None,
+                },
+                AppRule {
+                    process_name: "Game.exe".to_string(),
+                    excluded: true,
+                    mode: Some(InputMode::Vietnamese),
+                    output_strategy: None,
+                },
+            ],
+            ..SessionConfig::default()
+        };
+        let mut session = Session::new(config);
+
+        // Initial focus on Code.exe follows the configured default rule (English).
+        session.handle_event(SessionEvent::FocusChanged(WindowContext {
+            process_name: "Code.exe".to_string(),
+            is_password: false,
+        }));
+        assert_eq!(session.effective_mode(), InputMode::English);
+        let mut screen = String::new();
+        type_into_screen(&mut session, &mut screen, sample);
+        assert_eq!(screen, sample);
+
+        // Manual toggle in Code.exe must switch effective_mode() to Vietnamese and stay active.
+        assert_eq!(session.toggle_mode(), Some(InputMode::Vietnamese));
+        assert_eq!(session.effective_mode(), InputMode::Vietnamese);
+        screen.clear();
+        type_into_screen(&mut session, &mut screen, sample);
+        assert_eq!(screen, expected_vn);
+
+        // Switching away and returning to Code.exe remembers the manual override.
+        session.handle_event(SessionEvent::FocusChanged(WindowContext {
+            process_name: "Notepad.exe".to_string(),
+            is_password: false,
+        }));
+        assert_eq!(session.effective_mode(), InputMode::Vietnamese);
+        session.handle_event(SessionEvent::FocusChanged(WindowContext {
+            process_name: "code.exe".to_string(),
+            is_password: false,
+        }));
+        assert_eq!(session.effective_mode(), InputMode::Vietnamese);
+
+        // Toggling back returns Code.exe to English cleanly.
+        assert_eq!(session.toggle_mode(), Some(InputMode::English));
+        assert_eq!(session.effective_mode(), InputMode::English);
+
+        // Excluded apps remain locked to English and cannot be toggled.
+        session.handle_event(SessionEvent::FocusChanged(WindowContext {
+            process_name: "Game.exe".to_string(),
+            is_password: false,
+        }));
+        assert_eq!(session.effective_mode(), InputMode::English);
+        assert_eq!(session.toggle_mode(), None);
+        assert_eq!(session.effective_mode(), InputMode::English);
+    }
+}

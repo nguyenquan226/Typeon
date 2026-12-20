@@ -314,17 +314,33 @@ fn append_char_events(events: &mut Vec<InjectEvent>, ch: char) {
     }
 }
 
+/// Returns whether all clipboard formats can be preserved as plain text.
+#[must_use]
+pub fn can_preserve_clipboard_formats(formats: &[u32]) -> bool {
+    formats
+        .iter()
+        .all(|format| matches!(format, 1 | 7 | 13 | 16))
+}
+
+/// Returns whether the clipboard still contains the data written by Typeon.
+#[must_use]
+pub fn should_restore_clipboard(written_seq: u32, current_seq: u32) -> bool {
+    written_seq != 0 && written_seq == current_seq
+}
+
 #[cfg(windows)]
 mod win32 {
     use core::mem::size_of;
     use core::ptr::copy_nonoverlapping;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use ime_core::{OutputStrategy, prefers_clipboard_paste};
     use ime_engine::Edit;
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+        GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -339,10 +355,12 @@ mod win32 {
     use super::{
         InjectEvent, TrailingKey, build_bypass_restore_events,
         build_clipboard_paste_events_with_shift, build_commit_events_with_shift,
-        is_extended_inject_event, normalize_clipboard_newlines, prefers_split_injection,
-        split_commit_events_with_shift,
+        can_preserve_clipboard_formats, is_extended_inject_event, normalize_clipboard_newlines,
+        prefers_split_injection, should_restore_clipboard, split_commit_events_with_shift,
     };
     use crate::keymap::INJECTED_EXTRA_INFO;
+
+    static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
     fn make_key_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         INPUT {
@@ -504,25 +522,43 @@ mod win32 {
         }
     }
 
-    fn read_clipboard_utf16() -> Option<Vec<u16>> {
+    fn snapshot_plain_text_clipboard() -> Result<Option<Vec<u16>>, ()> {
         // SAFETY: Opens the clipboard without claiming ownership of any window.
         if unsafe { OpenClipboard(None) }.is_err() {
-            return None;
+            return Err(());
         }
 
         let result = (|| {
+            let mut formats = Vec::new();
+            let mut format = 0;
+            for _ in 0..256 {
+                // SAFETY: The clipboard is open on this thread.
+                format = unsafe { EnumClipboardFormats(format) };
+                if format == 0 {
+                    break;
+                }
+                formats.push(format);
+            }
+            if format != 0 || !can_preserve_clipboard_formats(&formats) {
+                return Err(());
+            }
+            if formats.is_empty() {
+                return Ok(None);
+            }
+
             // SAFETY: Clipboard is open on this thread; `CF_UNICODETEXT` yields an `HGLOBAL`.
-            let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT.0)) }.ok()?;
+            let handle =
+                unsafe { GetClipboardData(u32::from(CF_UNICODETEXT.0)) }.map_err(|_| ())?;
             let hglobal = HGLOBAL(handle.0);
             // SAFETY: `hglobal` is a valid clipboard memory handle while the clipboard is open.
             let byte_len = unsafe { GlobalSize(hglobal) };
             if byte_len < 2 {
-                return None;
+                return Err(());
             }
             // SAFETY: Locking `hglobal` returns a pointer valid until `GlobalUnlock`.
             let ptr = unsafe { GlobalLock(hglobal) };
             if ptr.is_null() {
-                return None;
+                return Err(());
             }
             let u16_len = byte_len / 2;
             let mut copy = vec![0u16; u16_len];
@@ -531,7 +567,7 @@ mod win32 {
                 copy_nonoverlapping(ptr.cast::<u16>(), copy.as_mut_ptr(), u16_len);
                 let _ = GlobalUnlock(hglobal);
             }
-            Some(copy)
+            Ok(Some(copy))
         })();
 
         // SAFETY: Always close the clipboard after opening it.
@@ -594,10 +630,13 @@ mod win32 {
         strategy: OutputStrategy,
         physical_shift_down: bool,
     ) -> Result<(), ()> {
-        let previous = read_clipboard_utf16();
+        let _guard = CLIPBOARD_LOCK.try_lock().map_err(|_| ())?;
+        let previous = snapshot_plain_text_clipboard()?;
         let normalized = normalize_clipboard_newlines(&edit.insert);
         let units: Vec<u16> = normalized.encode_utf16().collect();
         write_clipboard_utf16(&units)?;
+        // SAFETY: Queries the clipboard sequence number without accessing memory.
+        let written_seq = unsafe { GetClipboardSequenceNumber() };
 
         let events = build_clipboard_paste_events_with_shift(
             edit.backspaces,
@@ -608,14 +647,29 @@ mod win32 {
         let send_res = send_events(events).map_err(|_| ());
 
         // Restore previous clipboard text asynchronously after the target app processes Ctrl+V.
-        if let Some(prev_units) = previous {
-            let _ = std::thread::Builder::new()
-                .name("typeon-clip-restore".to_string())
-                .spawn(move || {
-                    std::thread::sleep(Duration::from_millis(80));
-                    let _ = write_clipboard_utf16(&prev_units);
-                });
-        }
+        let _ = std::thread::Builder::new()
+            .name("typeon-clip-restore".to_string())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                let Ok(_guard) = CLIPBOARD_LOCK.lock() else {
+                    return;
+                };
+                // SAFETY: Queries the clipboard sequence number without accessing memory.
+                let current_seq = unsafe { GetClipboardSequenceNumber() };
+                if should_restore_clipboard(written_seq, current_seq) {
+                    if let Some(prev_units) = previous {
+                        let _ = write_clipboard_utf16(&prev_units);
+                    } else {
+                        // SAFETY: Empty and close only after successfully opening the clipboard.
+                        unsafe {
+                            if OpenClipboard(None).is_ok() {
+                                let _ = EmptyClipboard();
+                                let _ = CloseClipboard();
+                            }
+                        }
+                    }
+                }
+            });
 
         send_res
     }
