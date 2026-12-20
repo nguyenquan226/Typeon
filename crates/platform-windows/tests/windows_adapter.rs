@@ -2,19 +2,21 @@
 //! UTF-16 `SendInput` batch generation, and end-to-end simulated Windows keystroke flow.
 
 use ime_core::{
-    KeyState, Modifiers, OutputStrategy, Session, SessionConfig, SessionEvent, SessionKey,
-    SessionOutput,
+    InputMode, KeyState, Modifiers, OutputStrategy, Session, SessionConfig, SessionEvent,
+    SessionKey, SessionOutput, WindowContext,
 };
-use ime_engine::Edit;
+use ime_engine::{Edit, EngineConfig, InputMethodKind};
 use ime_platform_windows::inject::{
     InjectEvent, TrailingKey, build_bypass_restore_events, build_clipboard_paste_events,
+    build_clipboard_paste_events_with_shift, build_commit_events_with_shift,
     build_commit_events_with_strategy, build_edit_events, build_edit_events_with_strategy,
-    is_extended_inject_event, normalize_clipboard_newlines, split_commit_events,
+    is_extended_inject_event, normalize_clipboard_newlines, prefers_split_injection,
+    split_commit_events, split_commit_events_with_shift,
 };
 use ime_platform_windows::keymap::{
     INJECTED_EXTRA_INFO, VK_OEM_3, is_self_injected, is_word_bypass_hotkey, vk_to_session_key,
 };
-use ime_platform_windows::password::{ES_PASSWORD_STYLE, style_has_password_flag};
+use ime_platform_windows::password::{ES_PASSWORD_STYLE, FocusTracker, style_has_password_flag};
 
 #[test]
 fn self_injected_extra_info_tag_is_detected() {
@@ -515,4 +517,347 @@ fn clipboard_newlines_normalize_lf_to_crlf_without_doubling() {
         normalize_clipboard_newlines("Line 1\r\nLine 2\nLine 3"),
         "Line 1\r\nLine 2\r\nLine 3"
     );
+}
+
+#[test]
+fn prefers_split_injection_isolates_notepad_only() {
+    assert!(prefers_split_injection("notepad.exe"));
+    assert!(prefers_split_injection("Notepad.EXE"));
+    assert!(!prefers_split_injection("chrome.exe"));
+    assert!(!prefers_split_injection("msedge.exe"));
+    assert!(!prefers_split_injection("Code.exe"));
+    assert!(!prefers_split_injection("WINWORD.EXE"));
+    assert!(!prefers_split_injection("WindowsTerminal.exe"));
+    assert!(!prefers_split_injection(""));
+}
+
+#[test]
+fn shift_left_and_clipboard_paste_respect_physical_shift_state() {
+    let edit = Edit {
+        backspaces: 2,
+        insert: "ÓA".to_string(),
+    };
+
+    // When physical Shift is already held, ShiftLeft must NOT emit ShiftDown or ShiftUp
+    // (which would release the user's held Shift key mid-word).
+    let held = build_commit_events_with_shift(&edit, None, OutputStrategy::ShiftLeft, true);
+    assert!(
+        !held.contains(&InjectEvent::ShiftDown) && !held.contains(&InjectEvent::ShiftUp),
+        "ShiftLeft must preserve already-held physical Shift: {held:?}"
+    );
+    assert_eq!(
+        held.get(0..4),
+        Some(
+            &[
+                InjectEvent::LeftDown,
+                InjectEvent::LeftUp,
+                InjectEvent::LeftDown,
+                InjectEvent::LeftUp,
+            ][..]
+        )
+    );
+
+    let (del_held, ins_held) =
+        split_commit_events_with_shift(&edit, None, OutputStrategy::ShiftLeft, true);
+    assert_eq!(
+        del_held,
+        vec![
+            InjectEvent::LeftDown,
+            InjectEvent::LeftUp,
+            InjectEvent::LeftDown,
+            InjectEvent::LeftUp,
+        ]
+    );
+    assert_eq!(
+        ins_held,
+        vec![
+            InjectEvent::UnicodeDown('Ó' as u16),
+            InjectEvent::UnicodeUp('Ó' as u16),
+            InjectEvent::UnicodeDown('A' as u16),
+            InjectEvent::UnicodeUp('A' as u16),
+        ]
+    );
+
+    // When physical Shift is NOT held, ShiftLeft behaves identically to before.
+    assert_eq!(
+        build_commit_events_with_shift(&edit, None, OutputStrategy::ShiftLeft, false),
+        build_commit_events_with_strategy(&edit, None, OutputStrategy::ShiftLeft)
+    );
+
+    // Clipboard paste while physical Shift is held must temporarily release Shift around Ctrl+V
+    // so target apps do not receive Ctrl+Shift+V, then restore ShiftDown afterwards.
+    let paste_held = build_clipboard_paste_events_with_shift(
+        2,
+        Some(TrailingKey::Char(' ')),
+        OutputStrategy::Backspace,
+        true,
+    );
+    assert_eq!(
+        paste_held,
+        vec![
+            InjectEvent::BackspaceDown,
+            InjectEvent::BackspaceUp,
+            InjectEvent::BackspaceDown,
+            InjectEvent::BackspaceUp,
+            InjectEvent::ShiftUp,
+            InjectEvent::CtrlDown,
+            InjectEvent::KeyVDown,
+            InjectEvent::KeyVUp,
+            InjectEvent::CtrlUp,
+            InjectEvent::ShiftDown,
+            InjectEvent::UnicodeDown(u16::from(b' ')),
+            InjectEvent::UnicodeUp(u16::from(b' ')),
+        ]
+    );
+
+    let paste_unheld = build_clipboard_paste_events_with_shift(
+        2,
+        Some(TrailingKey::Char(' ')),
+        OutputStrategy::Backspace,
+        false,
+    );
+    assert_eq!(
+        paste_unheld,
+        build_clipboard_paste_events(2, Some(' '), OutputStrategy::Backspace)
+    );
+}
+
+#[test]
+fn focus_tracker_preserves_typing_on_unchanged_probe_and_rejects_stale_probes() {
+    let mut tracker = FocusTracker::new();
+    let (gen1, ctx1) = tracker.on_foreground(100, "chrome.exe".to_string());
+    assert_eq!(
+        ctx1,
+        WindowContext {
+            process_name: "chrome.exe".to_string(),
+            is_password: false,
+        }
+    );
+    assert_eq!(tracker.current_process_name(), "chrome.exe");
+
+    // Simulate typing in both Telex and VNI while an asynchronous password probe completes
+    // with unchanged (chrome.exe, false): tracker returns None so Session is NOT reset.
+    for (method, first_half, second_half, expected) in [
+        (InputMethodKind::Telex, "viee", "tj", "việt"),
+        (InputMethodKind::Vni, "tie6", "1ng", "tiếng"),
+    ] {
+        let mut session = Session::new(SessionConfig {
+            engine: EngineConfig {
+                input_method: method,
+                ..EngineConfig::default()
+            },
+            ..SessionConfig::default()
+        });
+        let _ = session.handle_event(SessionEvent::FocusChanged(ctx1.clone()));
+        let mut screen = String::new();
+
+        for ch in first_half.chars() {
+            let resp = session.handle_event(SessionEvent::Key {
+                key: SessionKey::Char(ch),
+                state: KeyState::Down,
+                modifiers: Modifiers::default(),
+            });
+            match resp.output {
+                SessionOutput::PassThrough => screen.push(ch),
+                SessionOutput::Replace(edit) => {
+                    for _ in 0..edit.backspaces {
+                        screen.pop();
+                    }
+                    screen.push_str(&edit.insert);
+                }
+                _ => {}
+            }
+        }
+
+        // Redundant probe completion for the same non-password window must NOT emit FocusChanged.
+        assert_eq!(
+            tracker.on_probe_result(gen1, "chrome.exe".to_string(), false),
+            None
+        );
+
+        // Object focus inside the same non-password process returning is_password=false also must NOT reset.
+        let gen_obj = tracker.on_object_focus(101, "chrome.exe".to_string());
+        assert_eq!(
+            tracker.on_probe_result(gen_obj, "chrome.exe".to_string(), false),
+            None
+        );
+
+        for ch in second_half.chars() {
+            let resp = session.handle_event(SessionEvent::Key {
+                key: SessionKey::Char(ch),
+                state: KeyState::Down,
+                modifiers: Modifiers::default(),
+            });
+            match resp.output {
+                SessionOutput::PassThrough => screen.push(ch),
+                SessionOutput::Replace(edit) => {
+                    for _ in 0..edit.backspaces {
+                        screen.pop();
+                    }
+                    screen.push_str(&edit.insert);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(screen, expected, "active word lost for {method:?}");
+    }
+
+    // Genuine transition to a password control MUST emit FocusChanged(is_password=true).
+    let gen_pw = tracker.on_object_focus(200, "login.exe".to_string());
+    assert_eq!(
+        tracker.on_probe_result(gen_pw, "login.exe".to_string(), true),
+        Some(WindowContext {
+            process_name: "login.exe".to_string(),
+            is_password: true,
+        })
+    );
+
+    // Switching to another foreground window advances generation; a late probe for the old
+    // password dialog must be ignored so it cannot lock the new window into English mode.
+    let (gen_new, ctx_new) = tracker.on_foreground(300, "notepad.exe".to_string());
+    assert_eq!(ctx_new.process_name, "notepad.exe");
+    assert_eq!(
+        tracker.on_probe_result(gen_pw, "login.exe".to_string(), true),
+        None
+    );
+    assert_eq!(tracker.current_generation(), gen_new);
+    assert_eq!(tracker.current_process_name(), "notepad.exe");
+
+    // Leaving a password field inside the same app must emit FocusChanged(is_password=false).
+    let gen_pw2 = tracker.on_object_focus(301, "notepad.exe".to_string());
+    assert!(
+        tracker
+            .on_probe_result(gen_pw2, "notepad.exe".to_string(), true)
+            .is_some()
+    );
+    let gen_plain = tracker.on_object_focus(302, "notepad.exe".to_string());
+    assert_eq!(
+        tracker.on_probe_result(gen_plain, "notepad.exe".to_string(), false),
+        Some(WindowContext {
+            process_name: "notepad.exe".to_string(),
+            is_password: false,
+        })
+    );
+}
+
+#[test]
+fn simulated_vk_stream_covers_both_telex_and_vni_with_shift_and_capslock() {
+    let run_stream = |method: InputMethodKind,
+                      strategy: OutputStrategy,
+                      keys: &[(u32, bool, bool)]|
+     -> (String, bool) {
+        let mut session = Session::new(SessionConfig {
+            engine: EngineConfig {
+                input_method: method,
+                ..EngineConfig::default()
+            },
+            default_mode: InputMode::Vietnamese,
+            ..SessionConfig::default()
+        });
+        let mut screen = String::new();
+        let mut saw_shift_up_while_held = false;
+
+        for &(vk, shift, caps_lock) in keys {
+            let key = vk_to_session_key(vk, shift, caps_lock);
+            let resp = session.handle_event(SessionEvent::Key {
+                key,
+                state: KeyState::Down,
+                modifiers: Modifiers {
+                    shift,
+                    ..Modifiers::default()
+                },
+            });
+            match resp.output {
+                SessionOutput::PassThrough => {
+                    if let SessionKey::Char(ch) = key {
+                        screen.push(ch);
+                    }
+                }
+                SessionOutput::Replace(edit) => {
+                    let events = build_commit_events_with_shift(&edit, None, strategy, shift);
+                    if shift && events.contains(&InjectEvent::ShiftUp) {
+                        saw_shift_up_while_held = true;
+                    }
+                    let mut selected = 0usize;
+                    for ev in events {
+                        match ev {
+                            InjectEvent::BackspaceDown => {
+                                if selected > 0 {
+                                    for _ in 0..selected {
+                                        screen.pop();
+                                    }
+                                    selected = 0;
+                                } else {
+                                    screen.pop();
+                                }
+                            }
+                            InjectEvent::LeftDown => {
+                                selected += 1;
+                            }
+                            InjectEvent::UnicodeDown(u) => {
+                                if selected > 0 {
+                                    for _ in 0..selected {
+                                        screen.pop();
+                                    }
+                                    selected = 0;
+                                }
+                                if let Some(ch) = char::from_u32(u32::from(u)) {
+                                    screen.push(ch);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SessionOutput::CommitAndPass { edit } => {
+                    let trailing = match key {
+                        SessionKey::Char(ch) => Some(TrailingKey::Char(ch)),
+                        _ => None,
+                    };
+                    let events = build_commit_events_with_shift(&edit, trailing, strategy, shift);
+                    for ev in events {
+                        match ev {
+                            InjectEvent::BackspaceDown => {
+                                screen.pop();
+                            }
+                            InjectEvent::UnicodeDown(u) => {
+                                if let Some(ch) = char::from_u32(u32::from(u)) {
+                                    screen.push(ch);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SessionOutput::Consume => {}
+            }
+        }
+        (screen, saw_shift_up_while_held)
+    };
+
+    // Telex with physical Shift held throughout + ShiftLeft strategy: "HOAWCJ " -> "HOẶC ".
+    let telex_keys: Vec<(u32, bool, bool)> = [0x48u32, 0x4F, 0x41, 0x57, 0x43, 0x4A, 0x20]
+        .into_iter()
+        .map(|vk| (vk, vk != 0x20, false))
+        .collect();
+    let (telex_out, released_shift) = run_stream(
+        InputMethodKind::Telex,
+        OutputStrategy::ShiftLeft,
+        &telex_keys,
+    );
+    assert_eq!(telex_out, "HOẶC ");
+    assert!(
+        !released_shift,
+        "ShiftLeft must not release physically held Shift while typing uppercase Telex"
+    );
+
+    // VNI with CapsLock ON: "QUYNH2 " -> "QUỲNH ", "GIE61NG " -> "GIẾNG ".
+    let vni_keys: Vec<(u32, bool, bool)> = [
+        0x51u32, 0x55, 0x59, 0x4E, 0x48, 0x32, 0x20, 0x47, 0x49, 0x45, 0x36, 0x31, 0x4E, 0x47, 0x20,
+    ]
+    .into_iter()
+    .map(|vk| (vk, false, true))
+    .collect();
+    let (vni_out, _) = run_stream(InputMethodKind::Vni, OutputStrategy::Backspace, &vni_keys);
+    assert_eq!(vni_out, "QUỲNH GIẾNG ");
 }

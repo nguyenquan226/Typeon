@@ -9,8 +9,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use ime_core::{
-    InputMode, KeyState, Modifiers, Session, SessionConfig, SessionEvent, SessionKey,
-    SessionOutput, WindowContext,
+    InputMode, KeyState, Modifiers, Session, SessionConfig, SessionEvent, SessionKey, SessionOutput,
 };
 use ime_engine::{InputMethodKind, ToneStyle};
 use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -32,10 +31,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PWSTR;
 
 use crate::inject::{
-    TrailingKey, send_bypass_restore, send_commit_with_strategy, send_edit_with_strategy,
+    TrailingKey, send_bypass_restore, send_commit_for_process, send_edit_for_process,
 };
 use crate::keymap::{VK_OEM_3, is_self_injected, is_word_bypass_hotkey, vk_to_session_key};
-use crate::password::PasswordProbeWorker;
+use crate::password::{FocusTracker, PasswordProbeWorker};
 use crate::resilience::{should_reinstall_on_idle_focus, should_reinstall_on_system_event};
 
 type ModeCallback = Box<dyn FnMut(InputMode) + Send>;
@@ -46,6 +45,7 @@ struct HookRuntime {
     on_mode_changed: Option<ModeCallback>,
     on_reinstall_needed: Option<ReinstallCallback>,
     pw_worker: PasswordProbeWorker,
+    focus_tracker: FocusTracker,
     kb_hook_raw: isize,
     mouse_hook_raw: isize,
     last_key_event: Instant,
@@ -140,16 +140,14 @@ impl WindowsHook {
             }
             let mut session = Session::new(config);
             session.load_remembered_modes(remembered_modes);
-            let pw_worker = PasswordProbeWorker::spawn(|process_name, is_password| {
+            let pw_worker = PasswordProbeWorker::spawn(|generation, process_name, is_password| {
                 if let Ok(mut rt_guard) = RUNTIME.lock()
                     && let Some(rt) = rt_guard.as_mut()
+                    && let Some(ctx) =
+                        rt.focus_tracker
+                            .on_probe_result(generation, process_name, is_password)
                 {
-                    let response =
-                        rt.session
-                            .handle_event(SessionEvent::FocusChanged(WindowContext {
-                                process_name,
-                                is_password,
-                            }));
+                    let response = rt.session.handle_event(SessionEvent::FocusChanged(ctx));
                     if let Some(new_mode) = response.mode_changed
                         && let Some(cb) = rt.on_mode_changed.as_mut()
                     {
@@ -158,22 +156,23 @@ impl WindowsHook {
                 }
             });
 
+            let mut focus_tracker = FocusTracker::new();
             // Seed initial foreground window context if available.
             // SAFETY: `GetForegroundWindow` is safe to call from any UI thread.
             let fg = unsafe { GetForegroundWindow() };
             if !fg.is_invalid() {
                 let process_name = process_name_for_pid(hwnd_pid(fg));
-                let _ = session.handle_event(SessionEvent::FocusChanged(WindowContext {
-                    process_name: process_name.clone(),
-                    is_password: false,
-                }));
-                pw_worker.submit(fg, process_name);
+                let (generation, ctx) =
+                    focus_tracker.on_foreground(fg.0 as isize, process_name.clone());
+                let _ = session.handle_event(SessionEvent::FocusChanged(ctx));
+                pw_worker.submit(generation, fg, process_name);
             }
             *guard = Some(HookRuntime {
                 session,
                 on_mode_changed,
                 on_reinstall_needed,
                 pw_worker,
+                focus_tracker,
                 kb_hook_raw: 0,
                 mouse_hook_raw: 0,
                 last_key_event: now,
@@ -548,10 +547,14 @@ fn handle_keyboard_event(w_param: WPARAM, l_param: LPARAM) -> bool {
 
     let strategy = runtime.session.effective_output_strategy();
 
-    match response.output {
-        SessionOutput::PassThrough => false,
-        SessionOutput::Consume => true,
-        SessionOutput::Replace(edit) => send_edit_with_strategy(&edit, None, strategy).is_ok(),
+    let process_name = runtime.focus_tracker.current_process_name();
+    let (result, consume) = match response.output {
+        SessionOutput::PassThrough => return false,
+        SessionOutput::Consume => return true,
+        SessionOutput::Replace(edit) => (
+            send_edit_for_process(&edit, None, strategy, process_name, modifiers.shift),
+            true,
+        ),
         SessionOutput::CommitAndPass { edit } => {
             let trailing = match session_key {
                 SessionKey::Char(ch) => Some(TrailingKey::Char(ch)),
@@ -559,14 +562,17 @@ fn handle_keyboard_event(w_param: WPARAM, l_param: LPARAM) -> bool {
                 SessionKey::Tab => Some(TrailingKey::Tab),
                 _ => None,
             };
-            if trailing.is_some() {
-                send_commit_with_strategy(&edit, trailing, strategy).is_ok()
-            } else {
-                let _ = send_commit_with_strategy(&edit, None, strategy);
-                false
-            }
+            (
+                send_commit_for_process(&edit, trailing, strategy, process_name, modifiers.shift),
+                trailing.is_some(),
+            )
         }
+    };
+    if result.is_err() {
+        let _ = runtime.session.handle_event(SessionEvent::MouseClick);
+        return false;
     }
+    consume
 }
 
 unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
@@ -621,14 +627,13 @@ unsafe extern "system" fn win_event_proc(
         if let Ok(mut guard) = RUNTIME.try_lock()
             && let Some(runtime) = guard.as_mut()
         {
-            if event == EVENT_SYSTEM_FOREGROUND {
-                let response =
-                    runtime
-                        .session
-                        .handle_event(SessionEvent::FocusChanged(WindowContext {
-                            process_name: process_name.clone(),
-                            is_password: false,
-                        }));
+            let generation = if event == EVENT_SYSTEM_FOREGROUND {
+                let (generation, ctx) = runtime
+                    .focus_tracker
+                    .on_foreground(hwnd.0 as isize, process_name.clone());
+                let response = runtime
+                    .session
+                    .handle_event(SessionEvent::FocusChanged(ctx));
                 if let Some(new_mode) = response.mode_changed
                     && let Some(cb) = runtime.on_mode_changed.as_mut()
                 {
@@ -643,10 +648,15 @@ unsafe extern "system" fn win_event_proc(
                 {
                     cb();
                 }
-            }
+                generation
+            } else {
+                runtime
+                    .focus_tracker
+                    .on_object_focus(hwnd.0 as isize, process_name.clone())
+            };
 
             // Probe password field asynchronously on the worker thread without blocking this callback.
-            runtime.pw_worker.submit(hwnd, process_name);
+            runtime.pw_worker.submit(generation, hwnd, process_name);
         }
     }));
 }

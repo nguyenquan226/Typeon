@@ -101,6 +101,12 @@ pub fn build_edit_events_with_strategy(
     build_commit_events_with_strategy(edit, trailing_char.map(TrailingKey::Char), strategy)
 }
 
+/// Only Notepad needs separate deletion and insertion batches (BUG-04).
+#[must_use]
+pub fn prefers_split_injection(process_name: &str) -> bool {
+    process_name.eq_ignore_ascii_case("notepad.exe")
+}
+
 /// Splits an [`Edit`] and optional [`TrailingKey`] into `(delete_events, insert_events)` so
 /// callers on Windows 11 Notepad (WinUI 3 / RichEdit) can separate deletion from Unicode
 /// insertion and avoid dropped leading characters.
@@ -110,12 +116,23 @@ pub fn split_commit_events(
     trailing: Option<TrailingKey>,
     strategy: OutputStrategy,
 ) -> (Vec<InjectEvent>, Vec<InjectEvent>) {
+    split_commit_events_with_shift(edit, trailing, strategy, false)
+}
+/// Builds commit events while preserving a physically held Shift key.
+#[must_use]
+pub fn split_commit_events_with_shift(
+    edit: &Edit,
+    trailing: Option<TrailingKey>,
+    strategy: OutputStrategy,
+    physical_shift_down: bool,
+) -> (Vec<InjectEvent>, Vec<InjectEvent>) {
     let mut delete_events = Vec::with_capacity(edit.backspaces * 2 + 4);
     append_delete_prefix(
         &mut delete_events,
         edit.backspaces,
         !edit.insert.is_empty(),
         strategy,
+        physical_shift_down,
     );
 
     let mut insert_events = Vec::with_capacity(edit.insert.len() * 2 + 4);
@@ -135,7 +152,18 @@ pub fn build_commit_events_with_strategy(
     trailing: Option<TrailingKey>,
     strategy: OutputStrategy,
 ) -> Vec<InjectEvent> {
-    let (mut delete_events, insert_events) = split_commit_events(edit, trailing, strategy);
+    build_commit_events_with_shift(edit, trailing, strategy, false)
+}
+/// Builds commit events while preserving a physically held Shift key.
+#[must_use]
+pub fn build_commit_events_with_shift(
+    edit: &Edit,
+    trailing: Option<TrailingKey>,
+    strategy: OutputStrategy,
+    physical_shift_down: bool,
+) -> Vec<InjectEvent> {
+    let (mut delete_events, insert_events) =
+        split_commit_events_with_shift(edit, trailing, strategy, physical_shift_down);
     delete_events.extend(insert_events);
     delete_events
 }
@@ -168,20 +196,34 @@ pub fn build_clipboard_paste_events(
     trailing_char: Option<char>,
     strategy: OutputStrategy,
 ) -> Vec<InjectEvent> {
-    build_clipboard_paste_events_for_key(backspaces, trailing_char.map(TrailingKey::Char), strategy)
+    build_clipboard_paste_events_with_shift(
+        backspaces,
+        trailing_char.map(TrailingKey::Char),
+        strategy,
+        false,
+    )
 }
 
-fn build_clipboard_paste_events_for_key(
+/// Temporarily releases held Shift around Ctrl+V and restores it before the trailing key.
+#[must_use]
+pub fn build_clipboard_paste_events_with_shift(
     backspaces: usize,
     trailing: Option<TrailingKey>,
     strategy: OutputStrategy,
+    physical_shift_down: bool,
 ) -> Vec<InjectEvent> {
     let mut events = Vec::with_capacity(backspaces * 2 + 10);
-    append_delete_prefix(&mut events, backspaces, true, strategy);
+    append_delete_prefix(&mut events, backspaces, true, strategy, physical_shift_down);
+    if physical_shift_down {
+        events.push(InjectEvent::ShiftUp);
+    }
     events.push(InjectEvent::CtrlDown);
     events.push(InjectEvent::KeyVDown);
     events.push(InjectEvent::KeyVUp);
     events.push(InjectEvent::CtrlUp);
+    if physical_shift_down {
+        events.push(InjectEvent::ShiftDown);
+    }
     if let Some(key) = trailing {
         append_trailing_key(&mut events, key);
     }
@@ -207,6 +249,7 @@ fn append_delete_prefix(
     backspaces: usize,
     will_insert: bool,
     strategy: OutputStrategy,
+    physical_shift_down: bool,
 ) {
     if backspaces == 0 {
         return;
@@ -230,12 +273,16 @@ fn append_delete_prefix(
             }
         }
         OutputStrategy::ShiftLeft => {
-            events.push(InjectEvent::ShiftDown);
+            if !physical_shift_down {
+                events.push(InjectEvent::ShiftDown);
+            }
             for _ in 0..backspaces {
                 events.push(InjectEvent::LeftDown);
                 events.push(InjectEvent::LeftUp);
             }
-            events.push(InjectEvent::ShiftUp);
+            if !physical_shift_down {
+                events.push(InjectEvent::ShiftUp);
+            }
             // If nothing will overwrite the selection, press Backspace once to clear it.
             if !will_insert {
                 events.push(InjectEvent::BackspaceDown);
@@ -291,8 +338,9 @@ mod win32 {
 
     use super::{
         InjectEvent, TrailingKey, build_bypass_restore_events,
-        build_clipboard_paste_events_for_key, is_extended_inject_event,
-        normalize_clipboard_newlines, split_commit_events,
+        build_clipboard_paste_events_with_shift, build_commit_events_with_shift,
+        is_extended_inject_event, normalize_clipboard_newlines, prefers_split_injection,
+        split_commit_events_with_shift,
     };
     use crate::keymap::INJECTED_EXTRA_INFO;
 
@@ -403,13 +451,48 @@ mod win32 {
         trailing: Option<TrailingKey>,
         strategy: OutputStrategy,
     ) -> Result<(), u32> {
+        send_commit_for_process(edit, trailing, strategy, "notepad.exe", false)
+    }
+    /// Sends an edit with the foreground application's injection policy.
+    pub fn send_edit_for_process(
+        edit: &Edit,
+        trailing_char: Option<char>,
+        strategy: OutputStrategy,
+        process_name: &str,
+        physical_shift_down: bool,
+    ) -> Result<(), u32> {
+        send_commit_for_process(
+            edit,
+            trailing_char.map(TrailingKey::Char),
+            strategy,
+            process_name,
+            physical_shift_down,
+        )
+    }
+    /// Sends a single batch unless the target needs the Notepad workaround.
+    pub fn send_commit_for_process(
+        edit: &Edit,
+        trailing: Option<TrailingKey>,
+        strategy: OutputStrategy,
+        process_name: &str,
+        physical_shift_down: bool,
+    ) -> Result<(), u32> {
         if prefers_clipboard_paste(&edit.insert)
-            && paste_via_clipboard(edit, trailing, strategy).is_ok()
+            && paste_via_clipboard(edit, trailing, strategy, physical_shift_down).is_ok()
         {
             return Ok(());
         }
 
-        let (delete_events, insert_events) = split_commit_events(edit, trailing, strategy);
+        if !prefers_split_injection(process_name) {
+            return send_events(build_commit_events_with_shift(
+                edit,
+                trailing,
+                strategy,
+                physical_shift_down,
+            ));
+        }
+        let (delete_events, insert_events) =
+            split_commit_events_with_shift(edit, trailing, strategy, physical_shift_down);
         if !delete_events.is_empty() && !insert_events.is_empty() {
             send_events(delete_events)?;
             std::thread::sleep(Duration::from_millis(2));
@@ -509,13 +592,19 @@ mod win32 {
         edit: &Edit,
         trailing: Option<TrailingKey>,
         strategy: OutputStrategy,
+        physical_shift_down: bool,
     ) -> Result<(), ()> {
         let previous = read_clipboard_utf16();
         let normalized = normalize_clipboard_newlines(&edit.insert);
         let units: Vec<u16> = normalized.encode_utf16().collect();
         write_clipboard_utf16(&units)?;
 
-        let events = build_clipboard_paste_events_for_key(edit.backspaces, trailing, strategy);
+        let events = build_clipboard_paste_events_with_shift(
+            edit.backspaces,
+            trailing,
+            strategy,
+            physical_shift_down,
+        );
         let send_res = send_events(events).map_err(|_| ());
 
         // Restore previous clipboard text asynchronously after the target app processes Ctrl+V.
@@ -534,5 +623,6 @@ mod win32 {
 
 #[cfg(windows)]
 pub use win32::{
-    send_bypass_restore, send_commit_with_strategy, send_edit, send_edit_with_strategy,
+    send_bypass_restore, send_commit_for_process, send_commit_with_strategy, send_edit,
+    send_edit_for_process, send_edit_with_strategy,
 };
