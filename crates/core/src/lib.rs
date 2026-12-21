@@ -201,6 +201,7 @@ pub struct SessionResponse {
 }
 
 const MAX_HISTORY_ENTRIES: usize = 32;
+const MAX_ACTIVE_WORD_CHARS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HistoryEntry {
@@ -227,6 +228,7 @@ pub struct Session {
     remembered_modes: HashMap<String, InputMode>,
     hotkey: HotkeyDetector,
     english_word: String,
+    english_word_overflow: bool,
     bypass_word: bool,
     before_caret: VecDeque<HistoryEntry>,
     after_caret: Vec<HistoryEntry>,
@@ -247,6 +249,7 @@ impl Session {
             remembered_modes: HashMap::new(),
             hotkey: HotkeyDetector::default(),
             english_word: String::new(),
+            english_word_overflow: false,
             bypass_word: false,
             before_caret: VecDeque::new(),
             after_caret: Vec::new(),
@@ -281,6 +284,7 @@ impl Session {
         self.clear_history();
         self.bypass_word = true;
         self.english_word.clear();
+        self.english_word_overflow = false;
         let edit = if self.engine.display() != self.engine.raw_keys() {
             Some(compute_edit(self.engine.display(), self.engine.raw_keys()))
         } else {
@@ -379,6 +383,7 @@ impl Session {
         self.clear_history();
         self.engine.reset();
         self.english_word.clear();
+        self.english_word_overflow = false;
         self.bypass_word = false;
     }
 
@@ -404,6 +409,12 @@ impl Session {
                 return SessionResponse {
                     output: SessionOutput::PassThrough,
                     mode_changed,
+                };
+            }
+            HotkeyOutcome::ConsumeOnly => {
+                return SessionResponse {
+                    output: SessionOutput::Consume,
+                    mode_changed: None,
                 };
             }
             HotkeyOutcome::None => {}
@@ -505,7 +516,16 @@ impl Session {
                     if self.split_word.is_some() {
                         self.clear_history();
                     }
-                    map_engine_result(self.engine.process(KeyInput::Char(ch)))
+                    if self.engine.raw_keys().chars().count() >= MAX_ACTIVE_WORD_CHARS {
+                        if let Some(mut edit) = self.bypass_current_word() {
+                            edit.insert.push(ch);
+                            SessionOutput::Replace(edit)
+                        } else {
+                            SessionOutput::PassThrough
+                        }
+                    } else {
+                        map_engine_result(self.engine.process(KeyInput::Char(ch)))
+                    }
                 } else {
                     self.commit_vietnamese_word(Some(ch))
                 }
@@ -663,7 +683,13 @@ impl Session {
         let display = self.engine.display().to_string();
         if self.config.macro_enabled
             && !display.is_empty()
-            && let Some(expanded) = self.config.macros.expand(&display)
+            && let Some(expanded) = self.config.macros.expand(&display).or_else(|| {
+                if raw != display {
+                    self.config.macros.expand(&raw)
+                } else {
+                    None
+                }
+            })
         {
             let edit = compute_edit(&display, &expanded);
             self.engine.reset();
@@ -705,12 +731,20 @@ impl Session {
 
         if !allow_macro {
             self.english_word.clear();
+            self.english_word_overflow = false;
             return SessionOutput::PassThrough;
         }
 
         match key {
             SessionKey::Char(ch) if ch.is_alphanumeric() => {
-                self.english_word.push(ch);
+                if !self.english_word_overflow {
+                    if self.english_word.chars().count() < MAX_ACTIVE_WORD_CHARS {
+                        self.english_word.push(ch);
+                    } else {
+                        self.english_word.clear();
+                        self.english_word_overflow = true;
+                    }
+                }
                 SessionOutput::PassThrough
             }
             SessionKey::Backspace => {
@@ -725,10 +759,12 @@ impl Session {
                     SessionOutput::PassThrough
                 };
                 self.english_word.clear();
+                self.english_word_overflow = false;
                 output
             }
             SessionKey::Navigation | SessionKey::Left | SessionKey::Right => {
                 self.english_word.clear();
+                self.english_word_overflow = false;
                 SessionOutput::PassThrough
             }
             SessionKey::Ctrl

@@ -641,3 +641,67 @@ fn reedit_history_invalidates_conservatively_on_unsafe_or_unknown_boundaries() {
     ed5.type_text(&mut s5, "1");
     assert_eq!(ed5.text(), "a21");
 }
+
+#[test]
+fn alt_z_hotkey_ignores_autorepeat_and_consumes_matching_keyup() {
+    let mut session = Session::new(SessionConfig {
+        toggle_hotkey: ToggleHotkey::AltZ,
+        ..SessionConfig::default()
+    });
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+
+    // First Alt+Z press toggles Vietnamese -> English and consumes keydown.
+    let down1 = session.handle_event(key_down(SessionKey::Char('z'), alt));
+    assert_eq!(down1.output, SessionOutput::Consume);
+    assert_eq!(down1.mode_changed, Some(InputMode::English));
+    assert_eq!(session.effective_mode(), InputMode::English);
+
+    // Repeated Alt+Z keydown while held must be consumed WITHOUT toggling back.
+    let repeat = session.handle_event(key_down(SessionKey::Char('z'), alt));
+    assert_eq!(repeat.output, SessionOutput::Consume);
+    assert_eq!(repeat.mode_changed, None);
+    assert_eq!(session.effective_mode(), InputMode::English);
+
+    // Matching 'z' keyup is consumed cleanly and unlatches the hotkey.
+    let up = session.handle_event(key_up(SessionKey::Char('z'), alt));
+    assert_eq!(up.output, SessionOutput::Consume);
+    assert_eq!(up.mode_changed, None);
+
+    // Next fresh Alt+Z press toggles English -> Vietnamese once.
+    let down2 = session.handle_event(key_down(SessionKey::Char('z'), alt));
+    assert_eq!(down2.output, SessionOutput::Consume);
+    assert_eq!(down2.mode_changed, Some(InputMode::Vietnamese));
+    assert_eq!(session.effective_mode(), InputMode::Vietnamese);
+}
+
+#[test]
+fn long_uninterrupted_words_are_capped_safely_in_telex_and_vni() {
+    for (method, word_after, expected_after) in [
+        (InputMethodKind::Telex, "Vieetj", "Việt"),
+        (InputMethodKind::Vni, "Vie65t", "Việt"),
+    ] {
+        let mut session = Session::new(SessionConfig {
+            engine: EngineConfig {
+                input_method: method,
+                ..EngineConfig::default()
+            },
+            ..SessionConfig::default()
+        });
+        let mut screen = String::new();
+        let long_token: String = "b".repeat(120);
+        type_into_screen(&mut session, &mut screen, &long_token);
+        assert_eq!(screen, long_token);
+        assert!(
+            session.display().chars().count() <= 64,
+            "active engine buffer should stay bounded on long uninterrupted tokens"
+        );
+
+        // After a word break, normal Vietnamese typing resumes immediately.
+        type_into_screen(&mut session, &mut screen, " ");
+        type_into_screen(&mut session, &mut screen, word_after);
+        assert_eq!(screen, format!("{long_token} {expected_after}"));
+    }
+}

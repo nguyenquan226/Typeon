@@ -49,8 +49,10 @@ fn main() {
     let state_path = data_dir.join(STATE_FILE_NAME);
     let remembered_modes = load_state(&state_path);
 
-    if let Some(ref exe) = exe_path {
-        let _ = set_autostart(app_config.general.autostart, exe);
+    if let Some(ref exe) = exe_path
+        && let Err(err) = set_autostart(app_config.general.autostart, exe)
+    {
+        eprintln!("Typeon failed to sync autostart: {err}");
     }
 
     let session_config = app_config.to_session_config_with_data(exceptions, macros);
@@ -61,12 +63,16 @@ fn main() {
     let on_prefs_changed = Box::new(move |prefs: TrayPreferences| {
         app_config.general.input_method = prefs.input_method.into();
         app_config.general.tone_style = prefs.tone_style.into();
-        app_config.typing.spell_check = prefs.spell_check;
-        app_config.typing.restore_invalid = prefs.spell_check;
-        if app_config.general.autostart != prefs.autostart {
-            app_config.general.autostart = prefs.autostart;
-            if let Some(ref exe) = exe_for_cb {
-                let _ = set_autostart(prefs.autostart, exe);
+        if app_config.typing.spell_check != prefs.spell_check {
+            app_config.typing.spell_check = prefs.spell_check;
+            app_config.typing.restore_invalid = prefs.spell_check;
+        }
+        if app_config.general.autostart != prefs.autostart
+            && let Some(ref exe) = exe_for_cb
+        {
+            match set_autostart(prefs.autostart, exe) {
+                Ok(()) => app_config.general.autostart = prefs.autostart,
+                Err(err) => eprintln!("Typeon failed to update autostart: {err}"),
             }
         }
         if let Err(err) = save_config(&save_path, &app_config) {

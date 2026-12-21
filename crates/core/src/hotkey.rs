@@ -7,16 +7,19 @@ pub(crate) enum HotkeyOutcome {
     None,
     TogglePassThrough,
     ToggleConsume,
+    ConsumeOnly,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HotkeyDetector {
     ctrl_shift_armed: bool,
+    alt_z_latched: Option<char>,
 }
 
 impl HotkeyDetector {
     pub(crate) fn reset(&mut self) {
         self.ctrl_shift_armed = false;
+        self.alt_z_latched = None;
     }
 
     pub(crate) fn on_key(
@@ -27,17 +30,33 @@ impl HotkeyDetector {
         modifiers: Modifiers,
     ) -> HotkeyOutcome {
         match hotkey {
-            ToggleHotkey::CtrlShift => self.handle_ctrl_shift(key, state, modifiers),
+            ToggleHotkey::CtrlShift => {
+                self.alt_z_latched = None;
+                self.handle_ctrl_shift(key, state, modifiers)
+            }
             ToggleHotkey::AltZ => {
                 self.ctrl_shift_armed = false;
                 if state == KeyState::Down
-                    && matches!(key, SessionKey::Char('z' | 'Z'))
+                    && let SessionKey::Char(ch @ ('z' | 'Z')) = key
                     && modifiers.alt
                     && !modifiers.ctrl
                     && !modifiers.win
                 {
+                    if self.alt_z_latched == Some(ch) {
+                        return HotkeyOutcome::ConsumeOnly;
+                    }
+                    self.alt_z_latched = Some(ch);
                     HotkeyOutcome::ToggleConsume
+                } else if state == KeyState::Up && matches!(key, SessionKey::Char('z' | 'Z')) {
+                    if self.alt_z_latched.take().is_some() {
+                        HotkeyOutcome::ConsumeOnly
+                    } else {
+                        HotkeyOutcome::None
+                    }
                 } else {
+                    if state == KeyState::Up && key == SessionKey::Alt {
+                        self.alt_z_latched = None;
+                    }
                     HotkeyOutcome::None
                 }
             }

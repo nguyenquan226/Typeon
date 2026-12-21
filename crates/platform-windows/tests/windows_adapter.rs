@@ -7,12 +7,12 @@ use ime_core::{
 };
 use ime_engine::{Edit, EngineConfig, InputMethodKind};
 use ime_platform_windows::inject::{
-    InjectEvent, TrailingKey, build_bypass_restore_events, build_clipboard_paste_events,
-    build_clipboard_paste_events_with_shift, build_commit_events_with_shift,
-    build_commit_events_with_strategy, build_edit_events, build_edit_events_with_strategy,
-    can_preserve_clipboard_formats, is_extended_inject_event, normalize_clipboard_newlines,
-    prefers_split_injection, should_restore_clipboard, split_commit_events,
-    split_commit_events_with_shift,
+    InjectEvent, TrailingKey, build_alt_menu_mask_events, build_bypass_restore_events,
+    build_clipboard_paste_events, build_clipboard_paste_events_with_shift,
+    build_commit_events_with_shift, build_commit_events_with_strategy, build_edit_events,
+    build_edit_events_with_strategy, can_preserve_clipboard_formats, is_extended_inject_event,
+    normalize_clipboard_newlines, prefers_split_injection, should_restore_clipboard,
+    split_commit_events, split_commit_events_with_shift,
 };
 use ime_platform_windows::keymap::{
     INJECTED_EXTRA_INFO, VK_OEM_3, is_self_injected, is_word_bypass_hotkey, vk_to_session_key,
@@ -971,4 +971,12 @@ fn clipboard_format_and_sequence_guards_protect_user_clipboard() {
     assert!(should_restore_clipboard(42, 42));
     assert!(!should_restore_clipboard(42, 43));
     assert!(!should_restore_clipboard(0, 0));
+}
+
+#[test]
+fn build_alt_menu_mask_events_emits_ctrl_tap() {
+    assert_eq!(
+        build_alt_menu_mask_events(),
+        vec![InjectEvent::CtrlDown, InjectEvent::CtrlUp]
+    );
 }
