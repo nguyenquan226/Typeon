@@ -705,3 +705,45 @@ fn long_uninterrupted_words_are_capped_safely_in_telex_and_vni() {
         assert_eq!(screen, format!("{long_token} {expected_after}"));
     }
 }
+
+#[test]
+fn reedit_committed_word_can_toggle_off_diacritic_in_vni_and_telex() {
+    // VNI: `hoac85 ` ("hoặc ") + Left + `8` -> "hoạc "
+    let mut vni_left = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Vni,
+            ..EngineConfig::default()
+        },
+        ..SessionConfig::default()
+    });
+    let mut ed1 = SimulatedEditor::new();
+    ed1.type_text(&mut vni_left, "hoac85 ");
+    assert_eq!(ed1.text(), "hoặc ");
+    ed1.send_key(&mut vni_left, SessionKey::Left, Modifiers::default());
+    ed1.type_text(&mut vni_left, "8");
+    assert_eq!(ed1.text(), "hoạc ");
+
+    // VNI: `hoac85 ` ("hoặc ") + Backspace + `8` -> "hoạc"
+    let mut vni_bs = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Vni,
+            ..EngineConfig::default()
+        },
+        ..SessionConfig::default()
+    });
+    let mut ed2 = SimulatedEditor::new();
+    ed2.type_text(&mut vni_bs, "hoac85 ");
+    assert_eq!(ed2.text(), "hoặc ");
+    ed2.send_key(&mut vni_bs, SessionKey::Backspace, Modifiers::default());
+    ed2.type_text(&mut vni_bs, "8");
+    assert_eq!(ed2.text(), "hoạc");
+
+    // Telex: `hoawcj ` ("hoặc ") + Left + `w` -> "hoạc "
+    let mut telex_left = Session::new(SessionConfig::default());
+    let mut ed3 = SimulatedEditor::new();
+    ed3.type_text(&mut telex_left, "hoawcj ");
+    assert_eq!(ed3.text(), "hoặc ");
+    ed3.send_key(&mut telex_left, SessionKey::Left, Modifiers::default());
+    ed3.type_text(&mut telex_left, "w");
+    assert_eq!(ed3.text(), "hoạc ");
+}

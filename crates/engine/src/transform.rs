@@ -162,6 +162,7 @@ pub(crate) fn parse_raw(raw: &str, method: &dyn InputMethod) -> ParsedSyllable {
 
     for (raw_idx, key) in raw.chars().enumerate() {
         let current = build_syllable(&cells, tone);
+        let has_tone = tone != Tone::Level;
         match method.interpret(key, &current) {
             Action::Letter(ch) => cells.push(LetterCell::from_char(ch, raw_idx)),
             Action::SetTone(Tone::Level) => {
@@ -184,10 +185,10 @@ pub(crate) fn parse_raw(raw: &str, method: &dyn InputMethod) -> ParsedSyllable {
                     tone_explicitly_removed = false;
                 }
             }
-            Action::Stroke => apply_stroke(&mut cells, key, raw_idx, &mut locks),
-            Action::Circumflex => apply_circumflex(&mut cells, key, raw_idx, &mut locks),
-            Action::Breve => apply_breve(&mut cells, key, raw_idx, &mut locks),
-            Action::Horn => apply_horn(&mut cells, key, raw_idx, &mut locks),
+            Action::Stroke => apply_stroke(&mut cells, key, raw_idx, has_tone, &mut locks),
+            Action::Circumflex => apply_circumflex(&mut cells, key, raw_idx, has_tone, &mut locks),
+            Action::Breve => apply_breve(&mut cells, key, raw_idx, has_tone, &mut locks),
+            Action::Horn => apply_horn(&mut cells, key, raw_idx, has_tone, &mut locks),
         }
     }
 
@@ -249,6 +250,7 @@ fn apply_stroke(
     cells: &mut Vec<LetterCell>,
     key: char,
     raw_idx: usize,
+    has_tone: bool,
     locks: &mut TransformLocks,
 ) {
     if locks.stroke {
@@ -266,7 +268,11 @@ fn apply_stroke(
         if cell.base == 'd' {
             if cell.stroked {
                 cell.stroked = false;
-                cancelled = true;
+                if has_tone {
+                    cell.raw_indices.push(raw_idx);
+                } else {
+                    cancelled = true;
+                }
             } else {
                 cell.stroked = true;
                 cell.raw_indices.push(raw_idx);
@@ -285,6 +291,7 @@ fn apply_circumflex(
     cells: &mut Vec<LetterCell>,
     key: char,
     raw_idx: usize,
+    has_tone: bool,
     locks: &mut TransformLocks,
 ) {
     if locks.circumflex {
@@ -305,7 +312,12 @@ fn apply_circumflex(
         if matches_target {
             if cell.diacritic == Diacritic::Circumflex {
                 cell.diacritic = Diacritic::None;
-                cancelled = true;
+                if has_tone {
+                    cell.raw_indices.push(raw_idx);
+                    applied = true;
+                } else {
+                    cancelled = true;
+                }
             } else {
                 cell.diacritic = Diacritic::Circumflex;
                 cell.raw_indices.push(raw_idx);
@@ -331,7 +343,13 @@ fn apply_circumflex(
     }
 }
 
-fn apply_breve(cells: &mut Vec<LetterCell>, key: char, raw_idx: usize, locks: &mut TransformLocks) {
+fn apply_breve(
+    cells: &mut Vec<LetterCell>,
+    key: char,
+    raw_idx: usize,
+    has_tone: bool,
+    locks: &mut TransformLocks,
+) {
     if locks.breve {
         cells.push(LetterCell::from_char(key, raw_idx));
         return;
@@ -343,7 +361,12 @@ fn apply_breve(cells: &mut Vec<LetterCell>, key: char, raw_idx: usize, locks: &m
         if cell.base == 'a' {
             if cell.diacritic == Diacritic::Breve {
                 cell.diacritic = Diacritic::None;
-                cancelled = true;
+                if has_tone {
+                    cell.raw_indices.push(raw_idx);
+                    applied = true;
+                } else {
+                    cancelled = true;
+                }
             } else {
                 cell.diacritic = Diacritic::Breve;
                 cell.raw_indices.push(raw_idx);
@@ -361,7 +384,13 @@ fn apply_breve(cells: &mut Vec<LetterCell>, key: char, raw_idx: usize, locks: &m
     }
 }
 
-fn apply_horn(cells: &mut Vec<LetterCell>, key: char, raw_idx: usize, locks: &mut TransformLocks) {
+fn apply_horn(
+    cells: &mut Vec<LetterCell>,
+    key: char,
+    raw_idx: usize,
+    has_tone: bool,
+    locks: &mut TransformLocks,
+) {
     if locks.horn {
         cells.push(LetterCell::from_char(key, raw_idx));
         return;
@@ -396,9 +425,14 @@ fn apply_horn(cells: &mut Vec<LetterCell>, key: char, raw_idx: usize, locks: &mu
             }
             if let Some(o_cell) = cells.get_mut(idx + 1) {
                 o_cell.diacritic = Diacritic::None;
+                if has_tone {
+                    o_cell.raw_indices.push(raw_idx);
+                }
             }
-            cells.push(LetterCell::from_char(key, raw_idx));
-            locks.horn = true;
+            if !has_tone {
+                cells.push(LetterCell::from_char(key, raw_idx));
+                locks.horn = true;
+            }
         } else {
             if let Some(u_cell) = cells.get_mut(idx) {
                 u_cell.diacritic = Diacritic::Horn;
@@ -446,13 +480,19 @@ fn apply_horn(cells: &mut Vec<LetterCell>, key: char, raw_idx: usize, locks: &mu
                     cell.from_standalone_w = false;
                     cell.raw_indices.push(raw_idx);
                 }
+                locks.horn = true;
+            } else if has_tone {
+                if let Some(cell) = cells.get_mut(idx) {
+                    cell.diacritic = Diacritic::None;
+                    cell.raw_indices.push(raw_idx);
+                }
             } else {
                 if let Some(cell) = cells.get_mut(idx) {
                     cell.diacritic = Diacritic::None;
                 }
                 cells.push(LetterCell::from_char(key, raw_idx));
+                locks.horn = true;
             }
-            locks.horn = true;
         } else if let Some(cell) = cells.get_mut(idx) {
             cell.diacritic = Diacritic::Horn;
             cell.raw_indices.push(raw_idx);
