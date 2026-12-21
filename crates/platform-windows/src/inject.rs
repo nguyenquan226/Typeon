@@ -83,6 +83,12 @@ pub enum TrailingKey {
     Tab,
 }
 
+/// Builds a Ctrl tap to suppress Alt menu activation.
+#[must_use]
+pub fn build_alt_menu_mask_events() -> Vec<InjectEvent> {
+    vec![InjectEvent::CtrlDown, InjectEvent::CtrlUp]
+}
+
 /// Converts an [`Edit`] (plus an optional trailing character to re-emit after committing)
 /// into [`InjectEvent`]s using the default [`OutputStrategy::Backspace`].
 #[must_use]
@@ -353,7 +359,7 @@ mod win32 {
     };
 
     use super::{
-        InjectEvent, TrailingKey, build_bypass_restore_events,
+        InjectEvent, TrailingKey, build_alt_menu_mask_events, build_bypass_restore_events,
         build_clipboard_paste_events_with_shift, build_commit_events_with_shift,
         can_preserve_clipboard_formats, is_extended_inject_event, normalize_clipboard_newlines,
         prefers_split_injection, should_restore_clipboard, split_commit_events_with_shift,
@@ -438,6 +444,11 @@ mod win32 {
         } else {
             Err(sent)
         }
+    }
+
+    /// Sends a Ctrl tap to suppress Alt menu activation.
+    pub fn send_alt_menu_mask() -> Result<(), u32> {
+        send_events(build_alt_menu_mask_events())
     }
 
     /// Sends the given [`Edit`] using the default [`OutputStrategy::Backspace`].
@@ -677,6 +688,6 @@ mod win32 {
 
 #[cfg(windows)]
 pub use win32::{
-    send_bypass_restore, send_commit_for_process, send_commit_with_strategy, send_edit,
-    send_edit_for_process, send_edit_with_strategy,
+    send_alt_menu_mask, send_bypass_restore, send_commit_for_process, send_commit_with_strategy,
+    send_edit, send_edit_for_process, send_edit_with_strategy,
 };

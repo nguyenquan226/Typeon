@@ -142,3 +142,44 @@ fn single_word_bypass_restores_current_word_and_resumes_after_word_break() {
     assert!(!session.is_word_bypassed());
     assert_eq!(screen, "tieengs Việt");
 }
+
+#[test]
+fn macros_fall_back_to_raw_keys_when_telex_or_vni_transformed_keyword() {
+    use ime_engine::{EngineConfig, InputMethodKind};
+
+    // Telex: typing "as" transforms on screen to "á", yet macro "as" still expands cleanly.
+    let mut telex_macros = MacroTable::new();
+    telex_macros.insert("as", "application server");
+    let mut telex = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Telex,
+            ..EngineConfig::default()
+        },
+        macro_enabled: true,
+        macros: telex_macros,
+        ..SessionConfig::default()
+    });
+    let mut screen = String::new();
+    type_into_screen(&mut telex, &mut screen, "as ");
+    assert_eq!(screen, "application server ");
+
+    screen.clear();
+    type_into_screen(&mut telex, &mut screen, "AS ");
+    assert_eq!(screen, "APPLICATION SERVER ");
+
+    // VNI: typing "a1" transforms on screen to "á", yet macro "a1" still expands cleanly.
+    let mut vni_macros = MacroTable::new();
+    vni_macros.insert("a1", "Section A1");
+    let mut vni = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Vni,
+            ..EngineConfig::default()
+        },
+        macro_enabled: true,
+        macros: vni_macros,
+        ..SessionConfig::default()
+    });
+    screen.clear();
+    type_into_screen(&mut vni, &mut screen, "a1 ");
+    assert_eq!(screen, "Section A1 ");
+}

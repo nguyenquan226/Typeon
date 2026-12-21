@@ -31,7 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PWSTR;
 
 use crate::inject::{
-    TrailingKey, send_bypass_restore, send_commit_for_process, send_edit_for_process,
+    TrailingKey, send_alt_menu_mask, send_bypass_restore, send_commit_for_process,
+    send_edit_for_process,
 };
 use crate::keymap::{VK_OEM_3, is_self_injected, is_word_bypass_hotkey, vk_to_session_key};
 use crate::password::{FocusTracker, PasswordProbeWorker};
@@ -550,7 +551,12 @@ fn handle_keyboard_event(w_param: WPARAM, l_param: LPARAM) -> bool {
     let process_name = runtime.focus_tracker.current_process_name();
     let (result, consume) = match response.output {
         SessionOutput::PassThrough => return false,
-        SessionOutput::Consume => return true,
+        SessionOutput::Consume => {
+            if response.mode_changed.is_some() && modifiers.alt {
+                let _ = send_alt_menu_mask();
+            }
+            return true;
+        }
         SessionOutput::Replace(edit) => (
             send_edit_for_process(&edit, None, strategy, process_name, modifiers.shift),
             true,
