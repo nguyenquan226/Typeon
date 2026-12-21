@@ -51,6 +51,11 @@ pub(crate) fn is_plain_cancelled_ascii(parsed: &ParsedSyllable) -> bool {
         Some(start) => {
             let onset = render_plain_lowercase(cells.get(..start).unwrap_or(&[]));
             is_valid_onset(&onset)
+                || (start
+                    .checked_sub(1)
+                    .and_then(|idx| cells.get(idx))
+                    .is_some_and(LetterCell::is_cancelled_standalone_w)
+                    && onset.strip_suffix('w').is_some_and(is_valid_onset))
         }
         None => {
             // Consonant-only cancellations such as `ddd` -> `dd` or `ww` -> `w`.
@@ -374,6 +379,7 @@ fn is_incomplete_rime(rime: &str) -> bool {
         // Diacritic nuclei waiting for a mandatory coda
         "ă" | "â" | "iê" | "yê" | "uô" | "ươ" | "uâ" | "uă" | "oă" | "uyê" | "oo" | "oon" | "uơ"
         // Unmarked nuclei/rimes waiting for circumflex/horn/breve (free diacritic typing)
+        | "uu" | "ech" | "enh" | "eu"
         | "ie" | "iec" | "iem" | "ien" | "ieng" | "iep" | "iet" | "ieu"
         | "ye" | "yem" | "yen" | "yeng" | "yet" | "yeu"
         | "uye" | "uyen" | "uyet"

@@ -398,3 +398,126 @@ fn qu_gi_and_oon_rimes_validate_without_widening_other_onsets() {
         );
     }
 }
+
+#[test]
+fn uu_horn_targets_first_u_in_both_vni_and_telex() {
+    for (method, input, expected) in [
+        // VNI free-order `uu` + `7`
+        (InputMethodKind::Vni, "uu7", "ưu"),
+        (InputMethodKind::Vni, "UU7", "ƯU"),
+        (InputMethodKind::Vni, "Uu7", "Ưu"),
+        (InputMethodKind::Vni, "luu7", "lưu"),
+        (InputMethodKind::Vni, "cuu17", "cứu"),
+        (InputMethodKind::Vni, "cuu71", "cứu"),
+        (InputMethodKind::Vni, "huu47", "hữu"),
+        (InputMethodKind::Vni, "huu74", "hữu"),
+        (InputMethodKind::Vni, "luu57", "lựu"),
+        (InputMethodKind::Vni, "truu27", "trừu"),
+        (InputMethodKind::Vni, "cuu37", "cửu"),
+        (InputMethodKind::Vni, "uu77", "uu7"),
+        (InputMethodKind::Vni, "u7u7", "uu7"),
+        // Telex free-order `uu` + `w`
+        (InputMethodKind::Telex, "uuw", "ưu"),
+        (InputMethodKind::Telex, "UUW", "ƯU"),
+        (InputMethodKind::Telex, "Uuw", "Ưu"),
+        (InputMethodKind::Telex, "luuw", "lưu"),
+        (InputMethodKind::Telex, "cuusw", "cứu"),
+        (InputMethodKind::Telex, "cuuws", "cứu"),
+        (InputMethodKind::Telex, "huuxw", "hữu"),
+        (InputMethodKind::Telex, "huuwx", "hữu"),
+        (InputMethodKind::Telex, "luujw", "lựu"),
+        (InputMethodKind::Telex, "truufw", "trừu"),
+        (InputMethodKind::Telex, "uuww", "uuw"),
+        (InputMethodKind::Telex, "uwuw", "uuw"),
+        (InputMethodKind::Telex, "lwuw", "lwu"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, input),
+            expected,
+            "unexpected result for ({method:?}, {input:?})"
+        );
+    }
+}
+
+#[test]
+fn free_order_tone_before_diacritic_stays_incomplete_for_uu_ech_enh_eu() {
+    for (method, prefix, expected_mid, suffix, expected_final) in [
+        (InputMethodKind::Vni, "cuu1", "cúu", "7", "cứu"),
+        (InputMethodKind::Telex, "cuus", "cúu", "w", "cứu"),
+        (InputMethodKind::Vni, "lech5", "lẹch", "6", "lệch"),
+        (InputMethodKind::Telex, "lechj", "lẹch", "e", "lệch"),
+        (InputMethodKind::Vni, "benh5", "bẹnh", "6", "bệnh"),
+        (InputMethodKind::Telex, "benhj", "bẹnh", "e", "bệnh"),
+        (InputMethodKind::Vni, "neu1", "néu", "6", "nếu"),
+        (InputMethodKind::Telex, "neus", "néu", "e", "nếu"),
+        (InputMethodKind::Vni, "gieu4", "giẽu", "6", "giễu"),
+        (InputMethodKind::Telex, "gieux", "giẽu", "e", "giễu"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        let mid = type_only(&mut engine, prefix);
+        assert_eq!(
+            mid, expected_mid,
+            "mid-word flashed raw for ({method:?}, {prefix:?})"
+        );
+        assert_eq!(engine.spell_status(), SpellStatus::Incomplete);
+
+        // Finishing the diacritic makes it Valid.
+        let mut screen = mid;
+        for ch in suffix.chars() {
+            match engine.process(KeyInput::Char(ch)) {
+                EngineResult::PassThrough => screen.push(ch),
+                EngineResult::Replace(edit) => {
+                    for _ in 0..edit.backspaces {
+                        screen.pop();
+                    }
+                    screen.push_str(&edit.insert);
+                }
+            }
+        }
+        assert_eq!(screen, expected_final);
+        assert_eq!(engine.spell_status(), SpellStatus::Valid);
+        assert_eq!(engine.commit(), None);
+
+        // Committing the incomplete prefix without the diacritic still restores raw.
+        let mut raw_check = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(type_and_commit(&mut raw_check, prefix), prefix);
+    }
+}
+
+#[test]
+fn switching_uo_horn_to_uo_circumflex_clears_u_horn_in_vni_and_telex() {
+    for (method, input, expected) in [
+        (InputMethodKind::Vni, "d9uo76ng", "đuông"),
+        (InputMethodKind::Vni, "muo76n1", "muốn"),
+        (InputMethodKind::Telex, "dduowong", "đuông"),
+        (InputMethodKind::Telex, "muowons", "muốn"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, input),
+            expected,
+            "switching ươ -> uô failed for ({method:?}, {input:?})"
+        );
+    }
+}

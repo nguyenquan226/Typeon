@@ -213,3 +213,52 @@ fn backspace_on_qu_syllable_drops_orphaned_tone_instead_of_restoring_raw() {
     type_str(&mut vni, &mut screen, "a2");
     assert_eq!(screen, "quà");
 }
+
+#[test]
+fn backspace_on_uu_horn_preserves_first_u_horn_and_tone() {
+    // VNI: `uu7` ("ưu") -> Backspace -> "ư" (PassThrough).
+    let mut vni = Engine::new(EngineConfig {
+        input_method: ime_engine::InputMethodKind::Vni,
+        ..EngineConfig::default()
+    });
+    let mut screen = String::new();
+    type_str(&mut vni, &mut screen, "uu7");
+    assert_eq!(screen, "ưu");
+    assert_eq!(
+        apply_key(&mut vni, &mut screen, KeyInput::Backspace),
+        EngineResult::PassThrough
+    );
+    assert_eq!(screen, "ư");
+
+    // VNI: `cuu17` ("cứu") -> Backspace -> "cứ" -> Backspace -> "c".
+    vni.reset();
+    screen.clear();
+    type_str(&mut vni, &mut screen, "cuu17");
+    assert_eq!(screen, "cứu");
+    assert_eq!(
+        apply_key(&mut vni, &mut screen, KeyInput::Backspace),
+        EngineResult::PassThrough
+    );
+    assert_eq!(screen, "cứ");
+    assert_eq!(
+        apply_key(&mut vni, &mut screen, KeyInput::Backspace),
+        EngineResult::PassThrough
+    );
+    assert_eq!(screen, "c");
+
+    // Telex: `cuusw` ("cứu") -> Backspace -> "cứ" -> Backspace -> "c".
+    let mut telex = Engine::new(EngineConfig::default());
+    screen.clear();
+    type_str(&mut telex, &mut screen, "cuusw");
+    assert_eq!(screen, "cứu");
+    assert_eq!(
+        apply_key(&mut telex, &mut screen, KeyInput::Backspace),
+        EngineResult::PassThrough
+    );
+    assert_eq!(screen, "cứ");
+    assert_eq!(
+        apply_key(&mut telex, &mut screen, KeyInput::Backspace),
+        EngineResult::PassThrough
+    );
+    assert_eq!(screen, "c");
+}

@@ -52,6 +52,10 @@ impl LetterCell {
         }
     }
 
+    pub(crate) fn is_cancelled_standalone_w(&self) -> bool {
+        self.base == 'w' && self.raw_indices.len() > 1
+    }
+
     pub(crate) fn has_vietnamese_mark(&self) -> bool {
         self.diacritic != Diacritic::None || self.stroked
     }
@@ -293,7 +297,7 @@ fn apply_circumflex(
 
     let mut cancelled = false;
     let mut applied = false;
-    for cell in cells.iter_mut().rev() {
+    for (idx, cell) in cells.iter_mut().enumerate().rev() {
         let matches_target = match specific_target {
             Some(target) => cell.base == target,
             None => matches!(cell.base, 'a' | 'e' | 'o'),
@@ -306,6 +310,14 @@ fn apply_circumflex(
                 cell.diacritic = Diacritic::Circumflex;
                 cell.raw_indices.push(raw_idx);
                 applied = true;
+                if cell.base == 'o'
+                    && let Some(previous) = idx.checked_sub(1).and_then(|i| cells.get_mut(i))
+                    && previous.vowel() == Some(VowelBase::U)
+                    && previous.diacritic == Diacritic::Horn
+                {
+                    previous.diacritic = Diacritic::None;
+                    previous.from_standalone_w = false;
+                }
             }
             break;
         }
@@ -399,10 +411,18 @@ fn apply_horn(cells: &mut Vec<LetterCell>, key: char, raw_idx: usize, locks: &mu
         return;
     }
 
-    // Otherwise check the last `o` or `u`.
+    // Prefer the first u in an adjacent uu pair.
     let target_idx = cells
-        .iter()
-        .rposition(|c| matches!(c.vowel(), Some(VowelBase::O | VowelBase::U)));
+        .windows(2)
+        .position(|pair| {
+            pair.first().and_then(LetterCell::vowel) == Some(VowelBase::U)
+                && pair.get(1).and_then(LetterCell::vowel) == Some(VowelBase::U)
+        })
+        .or_else(|| {
+            cells
+                .iter()
+                .rposition(|c| matches!(c.vowel(), Some(VowelBase::O | VowelBase::U)))
+        });
 
     if let Some(idx) = target_idx {
         let (already_horned, standalone_w, orig_upper) = cells
