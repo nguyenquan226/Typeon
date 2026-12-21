@@ -262,3 +262,34 @@ fn backspace_on_uu_horn_preserves_first_u_horn_and_tone() {
     );
     assert_eq!(screen, "c");
 }
+
+#[test]
+fn backspace_after_toggling_off_diacritic_on_toned_syllable_stays_in_sync() {
+    // VNI: `hoac858` ("hoạc") -> Backspace -> "họa" (Old style) -> Backspace -> "họ".
+    let mut vni = Engine::new(EngineConfig {
+        input_method: ime_engine::InputMethodKind::Vni,
+        tone_style: ToneStyle::Old,
+        ..EngineConfig::default()
+    });
+    let mut screen = String::new();
+    type_str(&mut vni, &mut screen, "hoac858");
+    assert_eq!(screen, "hoạc");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "họa");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "họ");
+
+    // Telex: `hoawcjw` ("hoạc") -> Backspace -> "họa" -> Backspace -> "họ".
+    let mut telex = Engine::new(EngineConfig {
+        input_method: ime_engine::InputMethodKind::Telex,
+        tone_style: ToneStyle::Old,
+        ..EngineConfig::default()
+    });
+    screen.clear();
+    type_str(&mut telex, &mut screen, "hoawcjw");
+    assert_eq!(screen, "hoạc");
+    apply_key(&mut telex, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "họa");
+    apply_key(&mut telex, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "họ");
+}

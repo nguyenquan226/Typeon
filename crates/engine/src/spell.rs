@@ -58,9 +58,9 @@ pub(crate) fn is_plain_cancelled_ascii(parsed: &ParsedSyllable) -> bool {
                     && onset.strip_suffix('w').is_some_and(is_valid_onset))
         }
         None => {
-            // Consonant-only cancellations such as `ddd` -> `dd` or `ww` -> `w`.
+            // Consonant-only cancellations such as `ddd` -> `dd`, `d99` -> `d9`, or `ww` -> `w`.
             let plain = render_plain_lowercase(cells);
-            matches!(plain.as_str(), "dd" | "w")
+            matches!(plain.as_str(), "dd" | "d9" | "w")
         }
     }
 }

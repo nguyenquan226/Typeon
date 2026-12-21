@@ -521,3 +521,61 @@ fn switching_uo_horn_to_uo_circumflex_clears_u_horn_in_vni_and_telex() {
         );
     }
 }
+
+#[test]
+fn toggling_diacritic_or_stroke_on_toned_syllable_removes_it_cleanly() {
+    for (method, input, expected) in [
+        // VNI: toggle breve, circumflex, horn, stroke off on already-toned syllables
+        (InputMethodKind::Vni, "hoac858", "hoạc"),
+        (InputMethodKind::Vni, "hoac588", "hoạc"),
+        (InputMethodKind::Vni, "hoa8c58", "hoạc"),
+        (InputMethodKind::Vni, "hoac8588", "hoặc"),
+        (InputMethodKind::Vni, "hoac8580", "hoac"),
+        (InputMethodKind::Vni, "ban818", "bán"),
+        (InputMethodKind::Vni, "ba8n18", "bán"),
+        (InputMethodKind::Vni, "toi616", "tói"),
+        (InputMethodKind::Vni, "to6i16", "tói"),
+        (InputMethodKind::Vni, "moi717", "mói"),
+        (InputMethodKind::Vni, "mo7i17", "mói"),
+        (InputMethodKind::Vni, "d9u7o7c59", "dược"),
+        (InputMethodKind::Vni, "d9u7o7c576", "đuộc"),
+        (InputMethodKind::Vni, "quo737", "quỏ"),
+        (InputMethodKind::Vni, "a858", "ạ"),
+        (InputMethodKind::Vni, "a616", "á"),
+        (InputMethodKind::Vni, "tu717", "tú"),
+        // Telex: toggle breve, circumflex, horn, stroke off on already-toned syllables
+        (InputMethodKind::Telex, "hoawcjw", "hoạc"),
+        (InputMethodKind::Telex, "hoacjww", "hoạc"),
+        (InputMethodKind::Telex, "hoawcjww", "hoặc"),
+        (InputMethodKind::Telex, "bawnsw", "bán"),
+        (InputMethodKind::Telex, "bansww", "bán"),
+        (InputMethodKind::Telex, "tooiso", "tói"),
+        (InputMethodKind::Telex, "mowisw", "mói"),
+        (InputMethodKind::Telex, "dduowcjd", "dược"),
+        (InputMethodKind::Telex, "dduowcjwo", "đuộc"),
+        (InputMethodKind::Telex, "quowrw", "quỏ"),
+        (InputMethodKind::Telex, "awjw", "ạ"),
+        (InputMethodKind::Telex, "aasa", "á"),
+        // Untoned FR-06 ASCII escapes must remain unchanged
+        (InputMethodKind::Vni, "a88", "a8"),
+        (InputMethodKind::Vni, "ban88", "ban8"),
+        (InputMethodKind::Vni, "a66", "a6"),
+        (InputMethodKind::Vni, "d99", "d9"),
+        (InputMethodKind::Telex, "ddd", "dd"),
+        (InputMethodKind::Vni, "u7u7", "uu7"),
+        (InputMethodKind::Telex, "sooocs", "soóc"),
+        (InputMethodKind::Telex, "xooong", "xoong"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, input),
+            expected,
+            "unexpected toggle-diacritic result for ({method:?}, {input:?})"
+        );
+    }
+}
