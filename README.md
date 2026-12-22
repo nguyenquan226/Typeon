@@ -30,6 +30,15 @@ cargo build --release -p ime-app
 .\target\release\typeon.exe
 ```
 
+## Packaging a local release (Windows)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version v1.0.0
+```
+
+The ZIP archive, `typeon.exe`, and `SHA256SUMS.txt` are written to `dist\<Version>\`.
+
+
 ## Hotkeys
 
 - `Ctrl+Shift` (default) or `Alt+Z` (configurable in `config.toml`): toggle between Vietnamese and English mode for the current application.
@@ -50,7 +59,7 @@ Stored in `%APPDATA%\Typeon\` by default, or next to `typeon.exe` in **portable 
 - **Elevated (Administrator) applications:** Windows UIPI prevents a standard-privilege hook from sending input into elevated windows unless Typeon runs with matching elevation.
 - **Address bars & inline autocomplete (Chrome, Edge, Excel):** Inline autocomplete selections can interfere with plain Backspace replacement; add an `[[apps]]` rule with `output_strategy = "autocomplete_fix"` for `chrome.exe`, `msedge.exe`, or `EXCEL.EXE`.
 - **English words that are valid Vietnamese syllables:** In Vietnamese mode, Telex words such as `test` (`tét`), `Rust` (`Rút`), `mix` (`mĩ`), `six` (`sĩ`), or `see` (`sê`) form valid Vietnamese syllables. Mark terminals as `excluded = true` in `config.toml` or press `` Alt+` `` to bypass a single word.
-- **Macro keywords & hot-reload:** Macro lookup matches the transformed syllable text (so avoid Telex transform sequences such as `dd` as macro keys). Manual edits to `config.toml`, `macros.toml`, or `exceptions.txt` take effect after restarting Typeon.
+- **Macro keywords & configuration reload:** Macro lookup checks transformed text and falls back to raw keystrokes when needed. Manual edits to `config.toml`, `macros.toml`, or `exceptions.txt` take effect after restarting Typeon.
 - **Keyboard layout & other IMEs:** Virtual-key mapping targets the standard US layout. Disable Windows' built-in Vietnamese IME and other hook-based IMEs (UniKey/EVKey/OpenKey) while using Typeon.
 
 ## Uninstalling

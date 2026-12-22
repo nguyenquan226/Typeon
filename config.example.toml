@@ -1,0 +1,35 @@
+# Typeon example configuration
+# Copy to %APPDATA%\Typeon\config.toml (standard mode)
+# or rename to config.toml beside typeon.exe (portable mode).
+
+schema_version = 1
+
+[general]
+input_method = "telex"      # "telex" | "vni"
+tone_style = "old"          # "old" (hòa, thúy) | "new" (hoà, thuý)
+toggle_hotkey = "ctrl+shift" # "ctrl+shift" | "alt+z"
+default_mode = "vietnamese" # "vietnamese" | "english"
+autostart = false
+
+[typing]
+spell_check = true
+restore_invalid = true
+macro_enabled = true
+macro_in_english_mode = false
+
+# Recommended developer & inline-autocomplete rules:
+[[apps]]
+process = "WindowsTerminal.exe"
+excluded = true
+
+[[apps]]
+process = "chrome.exe"
+output_strategy = "autocomplete_fix"
+
+[[apps]]
+process = "msedge.exe"
+output_strategy = "autocomplete_fix"
+
+[[apps]]
+process = "EXCEL.EXE"
+output_strategy = "autocomplete_fix"
