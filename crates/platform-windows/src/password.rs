@@ -13,6 +13,22 @@ pub const fn style_has_password_flag(style: u32) -> bool {
     (style & ES_PASSWORD_STYLE) != 0
 }
 
+/// Returns whether the class is a Win32 Edit or RichEdit control.
+#[must_use]
+pub fn is_edit_control_class(class_name: &str) -> bool {
+    class_name.eq_ignore_ascii_case("Edit")
+        || class_name.to_ascii_lowercase().starts_with("richedit")
+}
+
+/// Outcome of the synchronous, non-blocking window-style password probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastPasswordProbe {
+    /// Confirmed Win32 Edit/RichEdit control with `ES_PASSWORD` set.
+    Password,
+    /// Not confirmed via window style; background worker must probe `EM_GETPASSWORDCHAR`.
+    Unknown,
+}
+
 use ime_core::WindowContext;
 
 /// Tracks the latest focus target and the context already delivered to the session.
@@ -41,27 +57,58 @@ impl FocusTracker {
     }
     /// Starts a new foreground context pending password detection.
     pub fn on_foreground(&mut self, hwnd_raw: isize, process_name: String) -> (u64, WindowContext) {
+        self.on_foreground_with_probe(hwnd_raw, process_name, FastPasswordProbe::Unknown)
+    }
+
+    /// Starts a foreground context using the synchronous style probe.
+    pub fn on_foreground_with_probe(
+        &mut self,
+        hwnd_raw: isize,
+        process_name: String,
+        fast_probe: FastPasswordProbe,
+    ) -> (u64, WindowContext) {
         self.generation = self.generation.wrapping_add(1);
         self.active_hwnd_raw = hwnd_raw;
         self.active_process_name = process_name.clone();
-        self.active_is_password = false;
+        self.active_is_password = fast_probe == FastPasswordProbe::Password;
         (
             self.generation,
             WindowContext {
                 process_name,
-                is_password: false,
+                is_password: self.active_is_password,
             },
         )
     }
     /// Invalidates older targets without changing the session context.
     pub fn on_object_focus(&mut self, hwnd_raw: isize, process_name: String) -> u64 {
-        if hwnd_raw != self.active_hwnd_raw
-            || !process_name.eq_ignore_ascii_case(&self.active_process_name)
+        self.on_object_focus_with_probe(hwnd_raw, process_name, FastPasswordProbe::Unknown)
+            .0
+    }
+
+    /// Invalidates older targets and immediately reports confirmed password contexts.
+    pub fn on_object_focus_with_probe(
+        &mut self,
+        hwnd_raw: isize,
+        process_name: String,
+        fast_probe: FastPasswordProbe,
+    ) -> (u64, Option<WindowContext>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.active_hwnd_raw = hwnd_raw;
+        if fast_probe == FastPasswordProbe::Password
+            && (!self.active_is_password
+                || !process_name.eq_ignore_ascii_case(&self.active_process_name))
         {
-            self.generation = self.generation.wrapping_add(1);
-            self.active_hwnd_raw = hwnd_raw;
+            self.active_process_name = process_name.clone();
+            self.active_is_password = true;
+            return (
+                self.generation,
+                Some(WindowContext {
+                    process_name,
+                    is_password: true,
+                }),
+            );
         }
-        self.generation
+        (self.generation, None)
     }
     /// Returns only current results that change the session context.
     pub fn on_probe_result(
@@ -93,11 +140,11 @@ mod win32 {
 
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GUITHREADINFO, GWL_STYLE, GetGUIThreadInfo, GetWindowLongW, GetWindowThreadProcessId,
-        SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+        GUITHREADINFO, GWL_STYLE, GetClassNameW, GetGUIThreadInfo, GetWindowLongW,
+        GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     };
 
-    use super::style_has_password_flag;
+    use super::{FastPasswordProbe, is_edit_control_class, style_has_password_flag};
 
     /// Win32 Edit control message `EM_GETPASSWORDCHAR` (`0x00D2`).
     const EM_GETPASSWORDCHAR: u32 = 0x00D2;
@@ -134,10 +181,56 @@ mod win32 {
         false
     }
 
-    fn check_single_control(hwnd: HWND) -> bool {
+    fn window_class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        // SAFETY: The buffer is writable for the duration of the class-name query.
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        buf.get(..usize::try_from(len).unwrap_or(0))
+            .map(String::from_utf16_lossy)
+            .unwrap_or_default()
+    }
+
+    fn single_control_style_is_password(hwnd: HWND) -> bool {
+        if !is_edit_control_class(&window_class_name(hwnd)) {
+            return false;
+        }
         // SAFETY: Read-only window style query.
         let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-        if style_has_password_flag(style) {
+        style_has_password_flag(style)
+    }
+
+    /// Checks Edit/RichEdit password styles without sending window messages.
+    #[must_use]
+    pub fn probe_hwnd_style_is_password(hwnd: HWND) -> FastPasswordProbe {
+        if hwnd.is_invalid() {
+            return FastPasswordProbe::Unknown;
+        }
+        if single_control_style_is_password(hwnd) {
+            return FastPasswordProbe::Password;
+        }
+        // SAFETY: The optional process ID pointer is omitted.
+        let thread_id = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        if thread_id == 0 {
+            return FastPasswordProbe::Unknown;
+        }
+        let mut gui = GUITHREADINFO {
+            cbSize: u32::try_from(size_of::<GUITHREADINFO>()).unwrap_or(0),
+            ..GUITHREADINFO::default()
+        };
+        // SAFETY: The GUI thread info structure is initialized with its size.
+        let ok = unsafe { GetGUIThreadInfo(thread_id, &mut gui) }.is_ok();
+        if ok
+            && !gui.hwndFocus.is_invalid()
+            && gui.hwndFocus != hwnd
+            && single_control_style_is_password(gui.hwndFocus)
+        {
+            return FastPasswordProbe::Password;
+        }
+        FastPasswordProbe::Unknown
+    }
+
+    fn check_single_control(hwnd: HWND) -> bool {
+        if single_control_style_is_password(hwnd) {
             return true;
         }
 
@@ -220,4 +313,4 @@ mod win32 {
 }
 
 #[cfg(windows)]
-pub use win32::{PasswordProbeWorker, probe_hwnd_is_password};
+pub use win32::{PasswordProbeWorker, probe_hwnd_is_password, probe_hwnd_style_is_password};

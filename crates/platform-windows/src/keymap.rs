@@ -103,3 +103,48 @@ pub const fn vk_to_session_key(vk: u32, shift: bool, caps_lock: bool) -> Session
         _ => SessionKey::Other,
     }
 }
+
+/// Action returned by the Alt+grave bypass latch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BypassLatchAction {
+    /// Trigger the bypass restore and consume the key.
+    Trigger,
+    /// Consume a repeated keydown or matching keyup.
+    Consume,
+    /// Continue normal key processing.
+    PassThrough,
+}
+
+/// Latches the grave key until release or focus reset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BypassKeyLatch {
+    latched: bool,
+}
+
+impl BypassKeyLatch {
+    /// Handles a key event, consuming repeats and release even after Alt is released.
+    pub fn on_key(
+        &mut self,
+        vk: u32,
+        key_state: KeyState,
+        modifiers: Modifiers,
+        is_vietnamese: bool,
+    ) -> BypassLatchAction {
+        if self.latched && vk == VK_OEM_3 {
+            if key_state == KeyState::Up {
+                self.latched = false;
+            }
+            return BypassLatchAction::Consume;
+        }
+        if !self.latched && is_vietnamese && is_word_bypass_hotkey(vk, key_state, modifiers) {
+            self.latched = true;
+            return BypassLatchAction::Trigger;
+        }
+        BypassLatchAction::PassThrough
+    }
+
+    /// Clears the latch after a foreground window change.
+    pub fn reset(&mut self) {
+        self.latched = false;
+    }
+}

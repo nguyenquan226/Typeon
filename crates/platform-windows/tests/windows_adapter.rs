@@ -12,12 +12,16 @@ use ime_platform_windows::inject::{
     build_commit_events_with_shift, build_commit_events_with_strategy, build_edit_events,
     build_edit_events_with_strategy, can_preserve_clipboard_formats, is_extended_inject_event,
     normalize_clipboard_newlines, prefers_split_injection, should_restore_clipboard,
-    split_commit_events, split_commit_events_with_shift,
+    split_bypass_restore_events, split_commit_events, split_commit_events_with_shift,
 };
 use ime_platform_windows::keymap::{
-    INJECTED_EXTRA_INFO, VK_OEM_3, is_self_injected, is_word_bypass_hotkey, vk_to_session_key,
+    BypassKeyLatch, BypassLatchAction, INJECTED_EXTRA_INFO, VK_OEM_3, is_self_injected,
+    is_word_bypass_hotkey, vk_to_session_key,
 };
-use ime_platform_windows::password::{ES_PASSWORD_STYLE, FocusTracker, style_has_password_flag};
+use ime_platform_windows::password::{
+    ES_PASSWORD_STYLE, FastPasswordProbe, FocusTracker, is_edit_control_class,
+    style_has_password_flag,
+};
 
 #[test]
 fn self_injected_extra_info_tag_is_detected() {
@@ -978,5 +982,188 @@ fn build_alt_menu_mask_events_emits_ctrl_tap() {
     assert_eq!(
         build_alt_menu_mask_events(),
         vec![InjectEvent::CtrlDown, InjectEvent::CtrlUp]
+    );
+}
+
+#[test]
+fn is_edit_control_class_filters_es_password_to_edit_and_richedit_only() {
+    for cls in [
+        "Edit",
+        "EDIT",
+        "edit",
+        "RichEdit",
+        "RichEdit20A",
+        "RichEdit20W",
+        "RICHEDIT50W",
+        "RichEditD2DPT",
+    ] {
+        assert!(
+            is_edit_control_class(cls),
+            "class {cls:?} should be recognized as Edit/RichEdit"
+        );
+    }
+
+    for cls in [
+        "",
+        "Button",
+        "ComboBox",
+        "ListBox",
+        "Static",
+        "Chrome_WidgetWin_1",
+        "MyEditBox",
+        "RichText",
+    ] {
+        assert!(
+            !is_edit_control_class(cls),
+            "class {cls:?} must NOT be treated as an Edit/RichEdit control"
+        );
+    }
+}
+
+#[test]
+fn focus_tracker_fast_password_probe_and_generation_updates() {
+    let mut tracker = FocusTracker::new();
+
+    // Foreground with confirmed Edit ES_PASSWORD seeds is_password=true immediately.
+    let (gen1, ctx1) =
+        tracker.on_foreground_with_probe(100, "login.exe".to_string(), FastPasswordProbe::Password);
+    assert_eq!(
+        ctx1,
+        WindowContext {
+            process_name: "login.exe".to_string(),
+            is_password: true,
+        }
+    );
+
+    // Same-HWND object focus MUST still advance generation so stale probes are rejected.
+    let (gen2, ctx2) = tracker.on_object_focus_with_probe(
+        100,
+        "login.exe".to_string(),
+        FastPasswordProbe::Unknown,
+    );
+    assert_ne!(gen2, gen1);
+    // Unknown fast probe must NOT prematurely clear is_password before worker checks EM_GETPASSWORDCHAR.
+    assert_eq!(ctx2, None);
+    // Stale probe from gen1 is rejected.
+    assert_eq!(
+        tracker.on_probe_result(gen1, "login.exe".to_string(), false),
+        None
+    );
+    // Worker confirming non-password on gen2 transitions cleanly to is_password=false.
+    assert_eq!(
+        tracker.on_probe_result(gen2, "login.exe".to_string(), false),
+        Some(WindowContext {
+            process_name: "login.exe".to_string(),
+            is_password: false,
+        })
+    );
+
+    // Fast-path Password detection on object focus immediately emits FocusChanged(is_password=true).
+    let (gen3, ctx3) = tracker.on_object_focus_with_probe(
+        101,
+        "login.exe".to_string(),
+        FastPasswordProbe::Password,
+    );
+    assert_ne!(gen3, gen2);
+    assert_eq!(
+        ctx3,
+        Some(WindowContext {
+            process_name: "login.exe".to_string(),
+            is_password: true,
+        })
+    );
+    // Redundant worker confirmation with is_password=true does not emit duplicate FocusChanged.
+    assert_eq!(
+        tracker.on_probe_result(gen3, "login.exe".to_string(), true),
+        None
+    );
+}
+
+#[test]
+fn bypass_key_latch_consumes_repeats_even_after_alt_released_and_resets_on_focus() {
+    let mut latch = BypassKeyLatch::default();
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    let none = Modifiers::default();
+
+    // First Alt+` in Vietnamese mode triggers bypass once.
+    assert_eq!(
+        latch.on_key(VK_OEM_3, KeyState::Down, alt, true),
+        BypassLatchAction::Trigger
+    );
+    // Autorepeat while Alt+` held is consumed without re-triggering.
+    assert_eq!(
+        latch.on_key(VK_OEM_3, KeyState::Down, alt, true),
+        BypassLatchAction::Consume
+    );
+    // Even if user releases Alt first while still holding backtick, repeats stay consumed.
+    assert_eq!(
+        latch.on_key(VK_OEM_3, KeyState::Down, none, false),
+        BypassLatchAction::Consume
+    );
+    // Matching KeyUp consumes once and clears the latch.
+    assert_eq!(
+        latch.on_key(VK_OEM_3, KeyState::Up, none, false),
+        BypassLatchAction::Consume
+    );
+    // Subsequent plain backtick passes through normally.
+    assert_eq!(
+        latch.on_key(VK_OEM_3, KeyState::Down, none, true),
+        BypassLatchAction::PassThrough
+    );
+
+    // Focus reset clears a wedged latch if KeyUp was lost.
+    assert_eq!(
+        latch.on_key(VK_OEM_3, KeyState::Down, alt, true),
+        BypassLatchAction::Trigger
+    );
+    latch.reset();
+    assert_eq!(
+        latch.on_key(VK_OEM_3, KeyState::Down, none, true),
+        BypassLatchAction::PassThrough
+    );
+}
+
+#[test]
+fn split_bypass_restore_events_preserves_alt_release_and_splits_notepad_edit() {
+    let (pre_del, pre_ins) = split_bypass_restore_events(None, OutputStrategy::Backspace);
+    assert_eq!(
+        pre_del,
+        vec![
+            InjectEvent::CtrlDown,
+            InjectEvent::CtrlUp,
+            InjectEvent::AltLeftUp,
+            InjectEvent::AltRightUp,
+        ]
+    );
+    assert!(pre_ins.is_empty());
+
+    let edit = Edit {
+        backspaces: 1,
+        insert: "ee".to_string(),
+    };
+    let (del_phase, ins_phase) =
+        split_bypass_restore_events(Some(&edit), OutputStrategy::Backspace);
+    assert_eq!(
+        del_phase,
+        vec![
+            InjectEvent::CtrlDown,
+            InjectEvent::CtrlUp,
+            InjectEvent::AltLeftUp,
+            InjectEvent::AltRightUp,
+            InjectEvent::BackspaceDown,
+            InjectEvent::BackspaceUp,
+        ]
+    );
+    assert_eq!(
+        ins_phase,
+        vec![
+            InjectEvent::UnicodeDown(u16::from(b'e')),
+            InjectEvent::UnicodeUp(u16::from(b'e')),
+            InjectEvent::UnicodeDown(u16::from(b'e')),
+            InjectEvent::UnicodeUp(u16::from(b'e')),
+        ]
     );
 }
