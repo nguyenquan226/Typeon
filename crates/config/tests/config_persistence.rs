@@ -186,3 +186,25 @@ fn macros_and_exceptions_files_roundtrip_atomically() {
     assert_eq!(loaded_state.get("code.exe"), Some(&InputMode::English));
     assert_eq!(loaded_state.get("zalo.exe"), Some(&InputMode::Vietnamese));
 }
+
+#[test]
+fn bundled_config_example_loads_with_current_schema() {
+    let example = include_str!("../../../config.example.toml");
+    let tmp = TempDirGuard::new("example");
+    let path = tmp.0.join(CONFIG_FILE_NAME);
+    assert!(fs::write(&path, example).is_ok());
+
+    match load_config(&path) {
+        LoadOutcome::Loaded(cfg) => {
+            assert_eq!(cfg.schema_version, ime_config::CURRENT_SCHEMA_VERSION);
+            assert!(
+                !cfg.apps.is_empty(),
+                "example config should include app rules"
+            );
+        }
+        other => assert!(
+            matches!(other, LoadOutcome::Loaded(_)),
+            "config.example.toml failed to load cleanly: {other:?}"
+        ),
+    }
+}

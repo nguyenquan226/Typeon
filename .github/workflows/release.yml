@@ -1,0 +1,177 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'SemVer tag for dry-run packaging (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  RELEASE_VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+
+jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify toolchain
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+      - name: Verify versions
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, tomllib
+          tag = os.environ["RELEASE_VERSION"]
+          if not re.fullmatch(r'^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$', tag):
+              raise SystemExit("Invalid release version")
+          version = tag[1:]
+          with open("Cargo.toml", "rb") as file:
+              workspace = tomllib.load(file)["workspace"]
+          if workspace["package"]["version"] != version:
+              raise SystemExit("Workspace version mismatch")
+          deps = ["ime-engine", "ime-core", "ime-config", "ime-platform-windows"]
+          for name in deps:
+              if workspace["dependencies"][name]["version"] != version:
+                  raise SystemExit(f"Dependency version mismatch: {name}")
+          metadata = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"]))
+          members = {p["name"]: p["version"] for p in metadata["packages"]
+                     if p["id"] in metadata["workspace_members"]}
+          for name in deps + ["ime-ffi", "ime-app"]:
+              if members.get(name) != version:
+                  raise SystemExit(f"Member version mismatch: {name}")
+          PY
+      - run: cargo test --locked -p ime-engine -p ime-core -p ime-config
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        with:
+          tool: cargo-deny@0.22.3
+      - run: cargo deny check
+
+  build-windows:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: resolve
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_VERSION -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$' -or $env:RELEASE_VERSION -match '[\r\n]') {
+              throw 'Invalid release version'
+          }
+          "version=$env:RELEASE_VERSION" >> $env:GITHUB_OUTPUT
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          rustup show
+          if ($LASTEXITCODE -ne 0) { throw 'rustup show failed' }
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'rustc failed' }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { throw 'cargo failed' }
+          $targets = rustup target list --installed
+          if ($LASTEXITCODE -ne 0 -or $targets -notcontains 'x86_64-pc-windows-msvc') {
+              throw 'Required Windows target unavailable'
+          }
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version "$env:RELEASE_VERSION" -SkipChecks
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: typeon-windows-release
+          if-no-files-found: error
+          path: |
+            dist/${{ steps.resolve.outputs.version }}/typeon-${{ steps.resolve.outputs.version }}-x86_64-pc-windows-msvc.zip
+            dist/${{ steps.resolve.outputs.version }}/typeon.exe
+            dist/${{ steps.resolve.outputs.version }}/SHA256SUMS.txt
+
+  publish-release:
+    runs-on: ubuntu-latest
+    needs: [verify-linux, build-windows]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: typeon-windows-release
+          path: release-assets
+      - name: Verify assets and extract release notes
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          ver = os.environ["RELEASE_VERSION"]
+          if not re.fullmatch(r'^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$', ver):
+              raise SystemExit("Invalid release version")
+          sums = Path("release-assets/SHA256SUMS.txt").read_bytes()
+          expected = {f"typeon-{ver}-x86_64-pc-windows-msvc.zip", "typeon.exe"}
+          lines = sums.decode("ascii").splitlines()
+          if b'\r' in sums or len(lines) != 2:
+              raise SystemExit("Invalid checksum manifest")
+          names = set()
+          for line in lines:
+              match = re.fullmatch(r"[0-9a-f]{64}  (.+)", line)
+              if not match:
+                  raise SystemExit("Invalid checksum entry")
+              names.add(match[1])
+          if names != expected:
+              raise SystemExit("Unexpected checksum entries")
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          section = re.search(r"^## \[" + re.escape(ver[1:]) +
+                              r"\](?: - [^\n]+)?\n(.*?)(?=^## \[|\Z)",
+                              changelog, re.M | re.S)
+          if not section or not section[1].strip():
+              raise SystemExit("Missing or empty changelog section")
+          Path("release-notes.md").write_text(section[1].strip() + "\n", encoding="utf-8")
+          PY
+          (cd release-assets && sha256sum --check --strict SHA256SUMS.txt)
+      - name: Create or update draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          ver = os.environ["RELEASE_VERSION"]
+          names = ["SHA256SUMS.txt", f"typeon-{ver}-x86_64-pc-windows-msvc.zip", "typeon.exe"]
+          assets = ["release-assets/" + name for name in names]
+          title = f"Typeon {ver} (Windows)"
+          result = subprocess.run(["gh", "release", "view", ver, "--json", "isDraft"],
+                                  capture_output=True, text=True)
+          if result.returncode == 0:
+              if json.loads(result.stdout)["isDraft"] is not True:
+                  raise SystemExit("Refusing to overwrite published release")
+              subprocess.run(["gh", "release", "edit", ver, "--title", title,
+                              "--notes-file", "release-notes.md",
+                              "--prerelease=" + str("-" in ver).lower()], check=True)
+              subprocess.run(["gh", "release", "upload", ver, "--clobber", *assets], check=True)
+          elif "release not found" in result.stderr.lower():
+              prerelease = ["--prerelease"] if "-" in ver else []
+              subprocess.run(["gh", "release", "create", ver, "--draft", "--verify-tag",
+                              *prerelease, "--title", title, "--notes-file", "release-notes.md",
+                              *assets], check=True)
+          else:
+              raise SystemExit(result.stderr or "Release query failed")
+          release = json.loads(subprocess.check_output(
+              ["gh", "release", "view", ver, "--json", "isDraft,assets"]))
+          if release["isDraft"] is not True or sorted(a["name"] for a in release["assets"]) != sorted(names):
+              raise SystemExit("Draft release postcondition failed")
+          PY
