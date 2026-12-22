@@ -10,17 +10,17 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-ime-engine = { version = "1.0.0", path = "crates/engine" }
-ime-core = { version = "1.0.0", path = "crates/core" }
-ime-config = { version = "1.0.0", path = "crates/config" }
-ime-platform-windows = { version = "1.0.0", path = "crates/platform-windows" }
+ime-engine = { version = "1.1.0", path = "crates/engine" }
+ime-core = { version = "1.1.0", path = "crates/core" }
+ime-config = { version = "1.1.0", path = "crates/config" }
+ime-platform-windows = { version = "1.1.0", path = "crates/platform-windows" }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
