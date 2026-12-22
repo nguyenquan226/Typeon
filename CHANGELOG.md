@@ -4,6 +4,8 @@ All notable changes to Typeon are documented in this file.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-22
+
 ### Added
 
 - Re-edit recently committed words using Backspace and the Left/Right arrows.

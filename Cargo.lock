@@ -291,7 +291,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "ime-app"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ime-config",
  "ime-core",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "ime-config"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ime-core",
  "ime-engine",
@@ -310,14 +310,14 @@ dependencies = [
 
 [[package]]
 name = "ime-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ime-engine",
 ]
 
 [[package]]
 name = "ime-engine"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "criterion",
  "proptest",
@@ -325,11 +325,11 @@ dependencies = [
 
 [[package]]
 name = "ime-ffi"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "ime-platform-windows"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ime-core",
  "ime-engine",
