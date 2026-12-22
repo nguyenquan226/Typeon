@@ -677,3 +677,173 @@ fn unified_mark_toggle_cleanly_removes_tone_diacritic_or_stroke_when_other_marks
         assert_eq!(engine.commit(), None);
     }
 }
+
+#[test]
+fn exception_prefix_never_downgrades_valid_vietnamese_words() {
+    let exceptions = vec![
+        "bàn".to_string(),
+        "Hải".to_string(),
+        "Đắk".to_string(),
+        "Lắk".to_string(),
+    ];
+
+    for (method, input, expected) in [
+        (InputMethodKind::Vni, "ban1", "bán"),
+        (InputMethodKind::Vni, "ban2", "bàn"),
+        (InputMethodKind::Vni, "ban", "ban"),
+        (InputMethodKind::Vni, "hai1", "hái"),
+        (InputMethodKind::Vni, "HAI1", "HÁI"),
+        (InputMethodKind::Vni, "hai", "hai"),
+        (InputMethodKind::Vni, "D9a81k", "Đắk"),
+        (InputMethodKind::Vni, "La81k", "Lắk"),
+        (InputMethodKind::Telex, "bans", "bán"),
+        (InputMethodKind::Telex, "banf", "bàn"),
+        (InputMethodKind::Telex, "hais", "hái"),
+        (InputMethodKind::Telex, "Hais", "Hái"),
+        (InputMethodKind::Telex, "Ddawks", "Đắk"),
+        (InputMethodKind::Telex, "Lawks", "Lắk"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            exceptions: exceptions.clone(),
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, input),
+            expected,
+            "exception list should not downgrade valid word ({method:?}, {input:?})"
+        );
+    }
+
+    // Incomplete non-standard exception prefixes still stay Incomplete mid-word and restore on commit.
+    for (method, input, expected_mid) in [
+        (InputMethodKind::Vni, "D9a8k", "Đăk"),
+        (InputMethodKind::Telex, "Ddawk", "Đăk"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            exceptions: exceptions.clone(),
+            ..EngineConfig::default()
+        });
+        assert_eq!(type_only(&mut engine, input), expected_mid);
+        assert_eq!(engine.spell_status(), SpellStatus::Incomplete);
+        let mut screen = expected_mid.to_string();
+        if let Some(edit) = engine.commit() {
+            for _ in 0..edit.backspaces {
+                screen.pop();
+            }
+            screen.push_str(&edit.insert);
+        }
+        assert_eq!(screen, input);
+    }
+}
+
+#[test]
+fn mid_word_ch_rimes_do_not_flash_raw_and_preserve_english_restore() {
+    for (method, prefix, expected_mid, suffix, expected_final) in [
+        (InputMethodKind::Vni, "ti1c", "tíc", "h", "tích"),
+        (InputMethodKind::Telex, "tisc", "tíc", "h", "tích"),
+        (InputMethodKind::Vni, "le65c", "lệc", "h", "lệch"),
+        (InputMethodKind::Telex, "leejc", "lệc", "h", "lệch"),
+        (InputMethodKind::Vni, "le6c", "lêc", "h5", "lệch"),
+        (InputMethodKind::Telex, "leec", "lêc", "hj", "lệch"),
+        (InputMethodKind::Vni, "hue65c", "huệc", "h", "huệch"),
+        (InputMethodKind::Telex, "hueejc", "huệc", "h", "huệch"),
+        (InputMethodKind::Vni, "huy5c", "huỵc", "h", "huỵch"),
+        (InputMethodKind::Telex, "huyjc", "huỵc", "h", "huỵch"),
+        (InputMethodKind::Vni, "quy5c", "quỵc", "h", "quỵch"),
+        (InputMethodKind::Telex, "quyjc", "quỵc", "h", "quỵch"),
+        (InputMethodKind::Vni, "hue5c", "huẹc", "h6", "huệch"),
+        (InputMethodKind::Telex, "huejc", "huẹc", "he", "huệch"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        let mid = type_only(&mut engine, prefix);
+        assert_eq!(
+            mid, expected_mid,
+            "mid-word flashed raw for ({method:?}, {prefix:?})"
+        );
+        assert_eq!(engine.spell_status(), SpellStatus::Incomplete);
+
+        let mut screen = mid;
+        for ch in suffix.chars() {
+            match engine.process(KeyInput::Char(ch)) {
+                EngineResult::PassThrough => screen.push(ch),
+                EngineResult::Replace(edit) => {
+                    for _ in 0..edit.backspaces {
+                        screen.pop();
+                    }
+                    screen.push_str(&edit.insert);
+                }
+            }
+        }
+        assert_eq!(screen, expected_final);
+        assert_eq!(engine.spell_status(), SpellStatus::Valid);
+        assert_eq!(engine.commit(), None);
+
+        // Committing the incomplete prefix without 'h' still restores raw keystrokes.
+        let mut commit_check = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(type_and_commit(&mut commit_check, prefix), prefix);
+    }
+
+    // Non-`qu` onset must not accept `yc` as incomplete.
+    for (method, invalid) in [
+        (InputMethodKind::Vni, "by5c"),
+        (InputMethodKind::Telex, "byjc"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(type_only(&mut engine, invalid), invalid);
+        assert_eq!(engine.spell_status(), SpellStatus::Invalid);
+    }
+
+    // Explicit tone removal on new incomplete rime preserves the untoned display on commit.
+    for (method, input, expected) in [
+        (InputMethodKind::Vni, "ti1c0", "tic"),
+        (InputMethodKind::Telex, "tiscz", "tic"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(type_and_commit(&mut engine, input), expected);
+    }
+
+    // Common English words must still restore cleanly on commit.
+    for word in [
+        "pic", "mic", "static", "music", "basic", "public", "nice", "price", "twice", "voice",
+        "device", "slice", "service", "logic", "topic", "panic", "epic", "click", "quick", "check",
+        "tech", "spec", "sec", "rec", "vec", "dec", "exec", "queue", "pisc",
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: InputMethodKind::Telex,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, word),
+            word,
+            "English word {word:?} must restore cleanly on commit"
+        );
+    }
+}

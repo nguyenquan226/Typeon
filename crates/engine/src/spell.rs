@@ -83,11 +83,19 @@ pub(crate) fn check_parsed_with_exceptions(
     tone_style: ToneStyle,
     exceptions: &[String],
 ) -> SpellStatus {
-    if !exceptions.is_empty()
-        && !parsed.cells.is_empty()
-        && let Some(status) = match_exception(parsed, tone_style, exceptions)
-    {
-        return status;
+    if !exceptions.is_empty() && !parsed.cells.is_empty() {
+        let exception_status = match_exception(parsed, tone_style, exceptions);
+        if exception_status == Some(SpellStatus::Valid) {
+            return SpellStatus::Valid;
+        }
+        let base = check_parsed(parsed);
+        if base == SpellStatus::Valid {
+            return SpellStatus::Valid;
+        }
+        if exception_status == Some(SpellStatus::Incomplete) {
+            return SpellStatus::Incomplete;
+        }
+        return base;
     }
     check_parsed(parsed)
 }
@@ -201,7 +209,7 @@ pub(crate) fn check_parsed(parsed: &ParsedSyllable) -> SpellStatus {
     rime.push_str(&coda);
 
     let rime_complete = is_complete_rime(&onset, &rime);
-    let rime_incomplete = !rime_complete && is_incomplete_rime(&rime);
+    let rime_incomplete = !rime_complete && is_incomplete_rime(&onset, &rime);
 
     if !rime_complete && !rime_incomplete {
         return SpellStatus::Invalid;
@@ -330,6 +338,10 @@ fn is_complete_rime(onset: &str, rime: &str) -> bool {
         return true;
     }
 
+    if onset == "qu" && rime == "êu" {
+        return false;
+    }
+
     if rime == "uơ" {
         return matches!(onset, "th" | "h" | "kh");
     }
@@ -373,7 +385,10 @@ fn is_complete_rime(onset: &str, rime: &str) -> bool {
     )
 }
 
-fn is_incomplete_rime(rime: &str) -> bool {
+fn is_incomplete_rime(onset: &str, rime: &str) -> bool {
+    if onset == "qu" && rime == "yc" {
+        return true;
+    }
     matches!(
         rime,
         // Diacritic nuclei waiting for a mandatory coda
@@ -388,5 +403,6 @@ fn is_incomplete_rime(rime: &str) -> bool {
         | "ưo" | "ưoc" | "ưoi" | "ưom" | "ưon" | "ưong" | "ưop" | "ưot" | "ưou"
         | "uơc" | "uơi" | "uơm" | "uơn" | "uơng" | "uơp" | "uơt" | "uơu"
         | "uan" | "uang" | "uat" | "uay" | "uac" | "uam"
+        | "ic" | "êc" | "uêc" | "uyc" | "uec"
     )
 }
