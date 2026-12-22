@@ -293,3 +293,115 @@ fn backspace_after_toggling_off_diacritic_on_toned_syllable_stays_in_sync() {
     apply_key(&mut telex, &mut screen, KeyInput::Backspace);
     assert_eq!(screen, "họ");
 }
+
+#[test]
+fn backspace_after_unified_mark_toggle_and_interleaving_stays_in_sync() {
+    // VNI & Telex: `thu733` / `thuwrr` ("thư") -> Backspace -> "th".
+    for (method, input) in [
+        (ime_engine::InputMethodKind::Vni, "thu733"),
+        (ime_engine::InputMethodKind::Telex, "thuwrr"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            ..EngineConfig::default()
+        });
+        let mut screen = String::new();
+        type_str(&mut engine, &mut screen, input);
+        assert_eq!(screen, "thư");
+        apply_key(&mut engine, &mut screen, KeyInput::Backspace);
+        assert_eq!(screen, "th");
+    }
+
+    // VNI & Telex: `tie61ng1` / `tieengss` ("tiêng") -> Backspace x3 -> "ti" (no phantom `1`/`s`).
+    for (method, input) in [
+        (ime_engine::InputMethodKind::Vni, "tie61ng1"),
+        (ime_engine::InputMethodKind::Telex, "tieengss"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            ..EngineConfig::default()
+        });
+        let mut screen = String::new();
+        type_str(&mut engine, &mut screen, input);
+        assert_eq!(screen, "tiêng");
+        apply_key(&mut engine, &mut screen, KeyInput::Backspace);
+        assert_eq!(screen, "tiên");
+        apply_key(&mut engine, &mut screen, KeyInput::Backspace);
+        assert_eq!(screen, "tiê");
+        apply_key(&mut engine, &mut screen, KeyInput::Backspace);
+        assert_eq!(screen, "ti");
+    }
+
+    // Interleaved toggles: `hoac8558` ("hoac") and `hoac8508` ("hoac") -> Backspace -> "hoa" (no `hoa8`).
+    for input in ["hoac8558", "hoac8508"] {
+        let mut vni = Engine::new(EngineConfig {
+            input_method: ime_engine::InputMethodKind::Vni,
+            ..EngineConfig::default()
+        });
+        let mut screen = String::new();
+        type_str(&mut vni, &mut screen, input);
+        assert_eq!(screen, "hoac");
+        apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+        assert_eq!(screen, "hoa");
+        apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+        assert_eq!(screen, "ho");
+    }
+
+    // Re-enabled breve after toggle-off: `hoac85588` ("hoăc") -> Backspace -> "hoă" -> Backspace -> "ho".
+    let mut vni = Engine::new(EngineConfig {
+        input_method: ime_engine::InputMethodKind::Vni,
+        ..EngineConfig::default()
+    });
+    let mut screen = String::new();
+    type_str(&mut vni, &mut screen, "hoac85588");
+    assert_eq!(screen, "hoăc");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "hoă");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "ho");
+
+    // Explicit tone removal `0` preserves `tone_explicitly_removed` on commit after Backspace.
+    vni.reset();
+    screen.clear();
+    type_str(&mut vni, &mut screen, "d9u7o7c50");
+    assert_eq!(screen, "đươc");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "đươ");
+    assert_eq!(vni.commit(), None);
+
+    // Explicit `0` on `tie61ng0` also backspaces cleanly to "ti".
+    vni.reset();
+    screen.clear();
+    type_str(&mut vni, &mut screen, "tie61ng0");
+    assert_eq!(screen, "tiêng");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "ti");
+
+    // Stroke toggle-off: `d9u7o7ng9` ("dương") -> Backspace x4 -> "d" (no phantom `d9`).
+    vni.reset();
+    screen.clear();
+    type_str(&mut vni, &mut screen, "d9u7o7ng9");
+    assert_eq!(screen, "dương");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "dươn");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "dươ");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "dư");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "d");
+
+    // Switching ươ -> uô via circumflex does not resurrect ư on Backspace (`d9u7o76ng`).
+    vni.reset();
+    screen.clear();
+    type_str(&mut vni, &mut screen, "d9u7o76ng");
+    assert_eq!(screen, "đuông");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "đuôn");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "đuô");
+    apply_key(&mut vni, &mut screen, KeyInput::Backspace);
+    assert_eq!(screen, "đu");
+}
