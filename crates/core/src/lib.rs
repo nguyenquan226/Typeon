@@ -517,12 +517,10 @@ impl Session {
                         self.clear_history();
                     }
                     if self.engine.raw_keys().chars().count() >= MAX_ACTIVE_WORD_CHARS {
-                        if let Some(mut edit) = self.bypass_current_word() {
-                            edit.insert.push(ch);
-                            SessionOutput::Replace(edit)
-                        } else {
-                            SessionOutput::PassThrough
-                        }
+                        self.clear_history();
+                        self.engine.reset();
+                        self.bypass_word = true;
+                        SessionOutput::PassThrough
                     } else {
                         map_engine_result(self.engine.process(KeyInput::Char(ch)))
                     }

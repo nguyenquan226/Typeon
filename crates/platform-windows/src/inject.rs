@@ -183,16 +183,31 @@ pub fn build_bypass_restore_events(
     edit: Option<&Edit>,
     strategy: OutputStrategy,
 ) -> Vec<InjectEvent> {
-    let mut events = vec![
+    let (mut phase1, phase2) = split_bypass_restore_events(edit, strategy);
+    phase1.extend(phase2);
+    phase1
+}
+
+/// Splits modifier release and deletion from word insertion for bypass restore.
+#[must_use]
+pub fn split_bypass_restore_events(
+    edit: Option<&Edit>,
+    strategy: OutputStrategy,
+) -> (Vec<InjectEvent>, Vec<InjectEvent>) {
+    let mut phase1 = vec![
         InjectEvent::CtrlDown,
         InjectEvent::CtrlUp,
         InjectEvent::AltLeftUp,
         InjectEvent::AltRightUp,
     ];
     if let Some(edit) = edit {
-        events.extend(build_edit_events_with_strategy(edit, None, strategy));
+        let (delete_events, insert_events) =
+            split_commit_events_with_shift(edit, None, strategy, false);
+        phase1.extend(delete_events);
+        (phase1, insert_events)
+    } else {
+        (phase1, Vec::new())
     }
-    events
 }
 
 /// Builds the delete prefix plus `Ctrl+V` (and optional trailing character) for clipboard paste.
@@ -362,7 +377,8 @@ mod win32 {
         InjectEvent, TrailingKey, build_alt_menu_mask_events, build_bypass_restore_events,
         build_clipboard_paste_events_with_shift, build_commit_events_with_shift,
         can_preserve_clipboard_formats, is_extended_inject_event, normalize_clipboard_newlines,
-        prefers_split_injection, should_restore_clipboard, split_commit_events_with_shift,
+        prefers_split_injection, should_restore_clipboard, split_bypass_restore_events,
+        split_commit_events_with_shift,
     };
     use crate::keymap::INJECTED_EXTRA_INFO;
 
@@ -460,6 +476,24 @@ mod win32 {
     pub fn send_bypass_restore(edit: Option<&Edit>, strategy: OutputStrategy) -> Result<(), u32> {
         let events = build_bypass_restore_events(edit, strategy);
         send_events(events)
+    }
+
+    /// Sends a bypass restore using split injection for processes that require it.
+    pub fn send_bypass_restore_for_process(
+        edit: Option<&Edit>,
+        strategy: OutputStrategy,
+        process_name: &str,
+    ) -> Result<(), u32> {
+        if edit.is_none() || !prefers_split_injection(process_name) {
+            return send_events(build_bypass_restore_events(edit, strategy));
+        }
+        let (phase1, phase2) = split_bypass_restore_events(edit, strategy);
+        send_events(phase1)?;
+        if !phase2.is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+            send_events(phase2)?;
+        }
+        Ok(())
     }
 
     /// Sends the given [`Edit`] using `strategy`, automatically switching to clipboard paste
@@ -688,6 +722,7 @@ mod win32 {
 
 #[cfg(windows)]
 pub use win32::{
-    send_alt_menu_mask, send_bypass_restore, send_commit_for_process, send_commit_with_strategy,
-    send_edit, send_edit_for_process, send_edit_with_strategy,
+    send_alt_menu_mask, send_bypass_restore, send_bypass_restore_for_process,
+    send_commit_for_process, send_commit_with_strategy, send_edit, send_edit_for_process,
+    send_edit_with_strategy,
 };

@@ -6,6 +6,7 @@ use core::fmt;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use ime_core::{
@@ -31,11 +32,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PWSTR;
 
 use crate::inject::{
-    TrailingKey, send_alt_menu_mask, send_bypass_restore, send_commit_for_process,
+    TrailingKey, send_alt_menu_mask, send_bypass_restore_for_process, send_commit_for_process,
     send_edit_for_process,
 };
-use crate::keymap::{VK_OEM_3, is_self_injected, is_word_bypass_hotkey, vk_to_session_key};
-use crate::password::{FocusTracker, PasswordProbeWorker};
+use crate::keymap::{BypassKeyLatch, BypassLatchAction, is_self_injected, vk_to_session_key};
+use crate::password::{FocusTracker, PasswordProbeWorker, probe_hwnd_style_is_password};
 use crate::resilience::{should_reinstall_on_idle_focus, should_reinstall_on_system_event};
 
 type ModeCallback = Box<dyn FnMut(InputMode) + Send>;
@@ -51,9 +52,11 @@ struct HookRuntime {
     mouse_hook_raw: isize,
     last_key_event: Instant,
     last_reinstall: Instant,
-    swallow_bypass_keyup: bool,
+    bypass_latch: BypassKeyLatch,
+    runtime_epoch: u64,
 }
 
+static NEXT_RUNTIME_EPOCH: AtomicU64 = AtomicU64::new(1);
 static RUNTIME: Mutex<Option<HookRuntime>> = Mutex::new(None);
 
 /// Errors returned when installing or running the Windows hook loop.
@@ -141,21 +144,24 @@ impl WindowsHook {
             }
             let mut session = Session::new(config);
             session.load_remembered_modes(remembered_modes);
-            let pw_worker = PasswordProbeWorker::spawn(|generation, process_name, is_password| {
-                if let Ok(mut rt_guard) = RUNTIME.lock()
-                    && let Some(rt) = rt_guard.as_mut()
-                    && let Some(ctx) =
-                        rt.focus_tracker
-                            .on_probe_result(generation, process_name, is_password)
-                {
-                    let response = rt.session.handle_event(SessionEvent::FocusChanged(ctx));
-                    if let Some(new_mode) = response.mode_changed
-                        && let Some(cb) = rt.on_mode_changed.as_mut()
+            let runtime_epoch = NEXT_RUNTIME_EPOCH.fetch_add(1, Ordering::Relaxed);
+            let pw_worker =
+                PasswordProbeWorker::spawn(move |generation, process_name, is_password| {
+                    if let Ok(mut rt_guard) = RUNTIME.lock()
+                        && let Some(rt) = rt_guard.as_mut()
+                        && rt.runtime_epoch == runtime_epoch
+                        && let Some(ctx) =
+                            rt.focus_tracker
+                                .on_probe_result(generation, process_name, is_password)
                     {
-                        cb(new_mode);
+                        let response = rt.session.handle_event(SessionEvent::FocusChanged(ctx));
+                        if let Some(new_mode) = response.mode_changed
+                            && let Some(cb) = rt.on_mode_changed.as_mut()
+                        {
+                            cb(new_mode);
+                        }
                     }
-                }
-            });
+                });
 
             let mut focus_tracker = FocusTracker::new();
             // Seed initial foreground window context if available.
@@ -163,8 +169,12 @@ impl WindowsHook {
             let fg = unsafe { GetForegroundWindow() };
             if !fg.is_invalid() {
                 let process_name = process_name_for_pid(hwnd_pid(fg));
-                let (generation, ctx) =
-                    focus_tracker.on_foreground(fg.0 as isize, process_name.clone());
+                let fast_probe = probe_hwnd_style_is_password(fg);
+                let (generation, ctx) = focus_tracker.on_foreground_with_probe(
+                    fg.0 as isize,
+                    process_name.clone(),
+                    fast_probe,
+                );
                 let _ = session.handle_event(SessionEvent::FocusChanged(ctx));
                 pw_worker.submit(generation, fg, process_name);
             }
@@ -178,7 +188,8 @@ impl WindowsHook {
                 mouse_hook_raw: 0,
                 last_key_event: now,
                 last_reinstall: now,
-                swallow_bypass_keyup: false,
+                bypass_latch: BypassKeyLatch::default(),
+                runtime_epoch,
             });
         }
 
@@ -519,19 +530,23 @@ fn handle_keyboard_event(w_param: WPARAM, l_param: LPARAM) -> bool {
 
     runtime.last_key_event = Instant::now();
 
-    if info.vkCode == VK_OEM_3 && key_state == KeyState::Up && runtime.swallow_bypass_keyup {
-        runtime.swallow_bypass_keyup = false;
-        return true;
-    }
-
-    if is_word_bypass_hotkey(info.vkCode, key_state, modifiers)
-        && runtime.session.effective_mode() == InputMode::Vietnamese
-    {
-        runtime.swallow_bypass_keyup = true;
-        let edit = runtime.session.bypass_current_word();
-        let strategy = runtime.session.effective_output_strategy();
-        let _ = send_bypass_restore(edit.as_ref(), strategy);
-        return true;
+    match runtime.bypass_latch.on_key(
+        info.vkCode,
+        key_state,
+        modifiers,
+        runtime.session.effective_mode() == InputMode::Vietnamese,
+    ) {
+        BypassLatchAction::Consume => return true,
+        BypassLatchAction::Trigger => {
+            let edit = runtime.session.bypass_current_word();
+            let strategy = runtime.session.effective_output_strategy();
+            let process_name = runtime.focus_tracker.current_process_name();
+            if send_bypass_restore_for_process(edit.as_ref(), strategy, process_name).is_err() {
+                let _ = runtime.session.handle_event(SessionEvent::MouseClick);
+            }
+            return true;
+        }
+        BypassLatchAction::PassThrough => {}
     }
 
     let response = runtime.session.handle_event(SessionEvent::Key {
@@ -630,13 +645,17 @@ unsafe extern "system" fn win_event_proc(
             return;
         }
         let process_name = process_name_for_pid(pid);
+        let fast_probe = probe_hwnd_style_is_password(hwnd);
         if let Ok(mut guard) = RUNTIME.try_lock()
             && let Some(runtime) = guard.as_mut()
         {
             let generation = if event == EVENT_SYSTEM_FOREGROUND {
-                let (generation, ctx) = runtime
-                    .focus_tracker
-                    .on_foreground(hwnd.0 as isize, process_name.clone());
+                runtime.bypass_latch.reset();
+                let (generation, ctx) = runtime.focus_tracker.on_foreground_with_probe(
+                    hwnd.0 as isize,
+                    process_name.clone(),
+                    fast_probe,
+                );
                 let response = runtime
                     .session
                     .handle_event(SessionEvent::FocusChanged(ctx));
@@ -656,9 +675,22 @@ unsafe extern "system" fn win_event_proc(
                 }
                 generation
             } else {
-                runtime
-                    .focus_tracker
-                    .on_object_focus(hwnd.0 as isize, process_name.clone())
+                let (generation, immediate_ctx) = runtime.focus_tracker.on_object_focus_with_probe(
+                    hwnd.0 as isize,
+                    process_name.clone(),
+                    fast_probe,
+                );
+                if let Some(ctx) = immediate_ctx {
+                    let response = runtime
+                        .session
+                        .handle_event(SessionEvent::FocusChanged(ctx));
+                    if let Some(new_mode) = response.mode_changed
+                        && let Some(cb) = runtime.on_mode_changed.as_mut()
+                    {
+                        cb(new_mode);
+                    }
+                }
+                generation
             };
 
             // Probe password field asynchronously on the worker thread without blocking this callback.

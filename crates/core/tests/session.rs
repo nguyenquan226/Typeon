@@ -707,6 +707,63 @@ fn long_uninterrupted_words_are_capped_safely_in_telex_and_vni() {
 }
 
 #[test]
+fn long_word_buffer_cap_preserves_transformed_prefix_and_resumes_after_boundary() {
+    for (method, prefix, expected_prefix, word_after, expected_after) in [
+        (InputMethodKind::Telex, "aa", "â", "Vieetj", "Việt"),
+        (InputMethodKind::Vni, "a6", "â", "Vie65t", "Việt"),
+    ] {
+        let mut session = Session::new(SessionConfig {
+            engine: EngineConfig {
+                input_method: method,
+                spell_check: false,
+                restore_invalid: false,
+                ..EngineConfig::default()
+            },
+            ..SessionConfig::default()
+        });
+        let mut screen = String::new();
+
+        // Fill up to exactly 64 raw keystrokes starting with a transformed Vietnamese prefix.
+        let filler: String = "b".repeat(62);
+        type_into_screen(&mut session, &mut screen, prefix);
+        type_into_screen(&mut session, &mut screen, &filler);
+        assert_eq!(screen, format!("{expected_prefix}{filler}"));
+
+        // The 65th raw keystroke must pass through WITHOUT rewriting the transformed prefix.
+        let overflow_resp =
+            session.handle_event(key_down(SessionKey::Char('x'), Modifiers::default()));
+        assert_eq!(overflow_resp.output, SessionOutput::PassThrough);
+        assert!(session.is_word_bypassed());
+        screen.push('x');
+        assert_eq!(screen, format!("{expected_prefix}{filler}x"));
+
+        // Backspace during overflow bypass also passes through cleanly.
+        let bs_resp = session.handle_event(key_down(SessionKey::Backspace, Modifiers::default()));
+        assert_eq!(bs_resp.output, SessionOutput::PassThrough);
+        screen.pop();
+        assert_eq!(screen, format!("{expected_prefix}{filler}"));
+
+        // Space, Enter, Tab, and Navigation all clear bypass so Vietnamese typing resumes.
+        for boundary in [
+            SessionKey::Char(' '),
+            SessionKey::Enter,
+            SessionKey::Tab,
+            SessionKey::Navigation,
+        ] {
+            let mut s = session.clone();
+            let _ = s.handle_event(key_down(boundary, Modifiers::default()));
+            assert!(
+                !s.is_word_bypassed(),
+                "boundary {boundary:?} should clear overflow bypass"
+            );
+            let mut resumed = String::new();
+            type_into_screen(&mut s, &mut resumed, word_after);
+            assert_eq!(resumed, expected_after);
+        }
+    }
+}
+
+#[test]
 fn reedit_committed_word_can_toggle_off_diacritic_in_vni_and_telex() {
     // VNI: `hoac85 ` ("hoặc ") + Left + `8` -> "hoạc "
     let mut vni_left = Session::new(SessionConfig {
