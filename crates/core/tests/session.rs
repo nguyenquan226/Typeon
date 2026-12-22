@@ -746,4 +746,45 @@ fn reedit_committed_word_can_toggle_off_diacritic_in_vni_and_telex() {
     ed3.send_key(&mut telex_left, SessionKey::Left, Modifiers::default());
     ed3.type_text(&mut telex_left, "w");
     assert_eq!(ed3.text(), "hoạc ");
+
+    // VNI: `thu73 ` ("thử ") + Left + `3` -> "thư ", and Backspace + `3` -> "thư"
+    let mut vni_tone_left = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Vni,
+            ..EngineConfig::default()
+        },
+        ..SessionConfig::default()
+    });
+    let mut ed4 = SimulatedEditor::new();
+    ed4.type_text(&mut vni_tone_left, "thu73 ");
+    assert_eq!(ed4.text(), "thử ");
+    ed4.send_key(&mut vni_tone_left, SessionKey::Left, Modifiers::default());
+    ed4.type_text(&mut vni_tone_left, "3");
+    assert_eq!(ed4.text(), "thư ");
+
+    let mut vni_tone_bs = Session::new(SessionConfig {
+        engine: EngineConfig {
+            input_method: InputMethodKind::Vni,
+            ..EngineConfig::default()
+        },
+        ..SessionConfig::default()
+    });
+    let mut ed5 = SimulatedEditor::new();
+    ed5.type_text(&mut vni_tone_bs, "thu73 ");
+    ed5.send_key(
+        &mut vni_tone_bs,
+        SessionKey::Backspace,
+        Modifiers::default(),
+    );
+    ed5.type_text(&mut vni_tone_bs, "3");
+    assert_eq!(ed5.text(), "thư");
+
+    // Telex: `thuwr ` ("thử ") + Left + `r` -> "thư "
+    let mut telex_tone_left = Session::new(SessionConfig::default());
+    let mut ed6 = SimulatedEditor::new();
+    ed6.type_text(&mut telex_tone_left, "thuwr ");
+    assert_eq!(ed6.text(), "thử ");
+    ed6.send_key(&mut telex_tone_left, SessionKey::Left, Modifiers::default());
+    ed6.type_text(&mut telex_tone_left, "r");
+    assert_eq!(ed6.text(), "thư ");
 }

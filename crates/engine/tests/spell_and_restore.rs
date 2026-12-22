@@ -579,3 +579,101 @@ fn toggling_diacritic_or_stroke_on_toned_syllable_removes_it_cleanly() {
         );
     }
 }
+
+#[test]
+fn unified_mark_toggle_cleanly_removes_tone_diacritic_or_stroke_when_other_marks_exist() {
+    for (method, input, expected) in [
+        // VNI: repeating tone key when syllable has diacritic or stroke
+        (InputMethodKind::Vni, "thu733", "thư"),
+        (InputMethodKind::Vni, "thu7333", "thử"),
+        (InputMethodKind::Vni, "a611", "â"),
+        (InputMethodKind::Vni, "d9a11", "đa"),
+        (InputMethodKind::Vni, "hoac855", "hoăc"),
+        (InputMethodKind::Vni, "tie61ng1", "tiêng"),
+        (InputMethodKind::Vni, "luu711", "lưu"),
+        // Telex: repeating tone key when syllable has diacritic or stroke
+        (InputMethodKind::Telex, "thuwrr", "thư"),
+        (InputMethodKind::Telex, "thuwrrr", "thử"),
+        (InputMethodKind::Telex, "aass", "â"),
+        (InputMethodKind::Telex, "ddass", "đa"),
+        (InputMethodKind::Telex, "hoawcjj", "hoăc"),
+        (InputMethodKind::Telex, "tieengss", "tiêng"),
+        (InputMethodKind::Telex, "luuwss", "lưu"),
+        // VNI: repeating diacritic/stroke when another Vietnamese mark exists or after tone removal
+        (InputMethodKind::Vni, "d9a88", "đa"),
+        (InputMethodKind::Vni, "d9a8ng8", "đang"),
+        (InputMethodKind::Vni, "d9e6n6", "đen"),
+        (InputMethodKind::Vni, "d9u7a7", "đua"),
+        (InputMethodKind::Vni, "d9u7o7ng9", "dương"),
+        (InputMethodKind::Vni, "hoac8508", "hoac"),
+        (InputMethodKind::Vni, "hoac8558", "hoac"),
+        (InputMethodKind::Vni, "hoac85588", "hoăc"),
+        (InputMethodKind::Vni, "thu7307", "thu"),
+        // Telex: repeating diacritic/stroke when another Vietnamese mark exists or after tone removal
+        (InputMethodKind::Telex, "ddaww", "đa"),
+        (InputMethodKind::Telex, "ddawngw", "đang"),
+        (InputMethodKind::Telex, "ddeene", "đen"),
+        (InputMethodKind::Telex, "dduaww", "đua"),
+        (InputMethodKind::Telex, "dduowngd", "dương"),
+        (InputMethodKind::Telex, "hoawcjzw", "hoac"),
+        (InputMethodKind::Telex, "hoawcjjw", "hoac"),
+        (InputMethodKind::Telex, "hoawcjjww", "hoăc"),
+        (InputMethodKind::Telex, "thuwrzw", "thu"),
+        // Pure-ASCII FR-06 escapes (no other Vietnamese mark) must stay unchanged
+        (InputMethodKind::Vni, "thu33", "thu3"),
+        (InputMethodKind::Vni, "a11", "a1"),
+        (InputMethodKind::Vni, "ban11", "ban1"),
+        (InputMethodKind::Vni, "uo77", "uo7"),
+        (InputMethodKind::Telex, "uoww", "uow"),
+        (InputMethodKind::Telex, "quoww", "quow"),
+        (InputMethodKind::Telex, "ww", "w"),
+        (InputMethodKind::Telex, "ass", "as"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            type_and_commit(&mut engine, input),
+            expected,
+            "unexpected unified toggle result for ({method:?}, {input:?})"
+        );
+    }
+
+    // Mid-word horn toggle-off stays incomplete (no raw flash) and can switch or re-enable cleanly.
+    for (method, prefix, expected_mid, suffix, expected_final) in [
+        (InputMethodKind::Vni, "d9u7o7ng7", "đuong", "6", "đuông"),
+        (InputMethodKind::Telex, "dduowngw", "đuong", "o", "đuông"),
+        (InputMethodKind::Vni, "d9u7o7c57", "đuọc", "6", "đuộc"),
+        (InputMethodKind::Vni, "thu7o737", "thủo", "7", "thuở"),
+        (InputMethodKind::Telex, "thuwowrw", "thủo", "w", "thuở"),
+    ] {
+        let mut engine = Engine::new(EngineConfig {
+            input_method: method,
+            spell_check: true,
+            restore_invalid: true,
+            ..EngineConfig::default()
+        });
+        let mid = type_only(&mut engine, prefix);
+        assert_eq!(
+            mid, expected_mid,
+            "unexpected mid-word display for ({method:?}, {prefix:?})"
+        );
+        let mut screen = mid;
+        for ch in suffix.chars() {
+            match engine.process(KeyInput::Char(ch)) {
+                EngineResult::PassThrough => screen.push(ch),
+                EngineResult::Replace(edit) => {
+                    for _ in 0..edit.backspaces {
+                        screen.pop();
+                    }
+                    screen.push_str(&edit.insert);
+                }
+            }
+        }
+        assert_eq!(screen, expected_final);
+        assert_eq!(engine.commit(), None);
+    }
+}

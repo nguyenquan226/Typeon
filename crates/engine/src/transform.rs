@@ -12,6 +12,8 @@ pub(crate) struct LetterCell {
     stroked: bool,
     from_standalone_w: bool,
     raw_indices: Vec<usize>,
+    diacritic_raw_indices: Vec<usize>,
+    stroke_raw_indices: Vec<usize>,
 }
 
 impl LetterCell {
@@ -23,6 +25,8 @@ impl LetterCell {
             stroked: false,
             from_standalone_w: false,
             raw_indices: vec![raw_idx],
+            diacritic_raw_indices: Vec::new(),
+            stroke_raw_indices: Vec::new(),
         }
     }
 
@@ -85,6 +89,7 @@ pub(crate) struct ParsedSyllable {
     pub(crate) has_cancelled_transform: bool,
     pub(crate) tone_explicitly_removed: bool,
     tone_raw_indices: Vec<usize>,
+    dead_toggle_indices: Vec<usize>,
 }
 
 /// Returns the index where the vowel nucleus starts, folding `u` in `qu` and `i` in `gi`
@@ -157,12 +162,13 @@ pub(crate) fn parse_raw(raw: &str, method: &dyn InputMethod) -> ParsedSyllable {
     let mut cells: Vec<LetterCell> = Vec::new();
     let mut tone = Tone::Level;
     let mut tone_raw_indices: Vec<usize> = Vec::new();
+    let mut dead_toggle_indices = Vec::new();
     let mut locks = TransformLocks::default();
     let mut tone_explicitly_removed = false;
 
     for (raw_idx, key) in raw.chars().enumerate() {
         let current = build_syllable(&cells, tone);
-        let has_tone = tone != Tone::Level;
+        let has_tone_context = tone != Tone::Level || tone_explicitly_removed;
         match method.interpret(key, &current) {
             Action::Letter(ch) => cells.push(LetterCell::from_char(ch, raw_idx)),
             Action::SetTone(Tone::Level) => {
@@ -175,20 +181,54 @@ pub(crate) fn parse_raw(raw: &str, method: &dyn InputMethod) -> ParsedSyllable {
                     cells.push(LetterCell::from_char(key, raw_idx));
                 } else if tone == new_tone {
                     tone = Tone::Level;
-                    let mut cell = LetterCell::from_char(key, raw_idx);
-                    cell.raw_indices.append(&mut tone_raw_indices);
-                    cells.push(cell);
-                    locks.tone = true;
+                    if cells.iter().any(LetterCell::has_vietnamese_mark) {
+                        dead_toggle_indices.append(&mut tone_raw_indices);
+                        dead_toggle_indices.push(raw_idx);
+                        tone_explicitly_removed = true;
+                    } else {
+                        let mut cell = LetterCell::from_char(key, raw_idx);
+                        cell.raw_indices.append(&mut tone_raw_indices);
+                        cells.push(cell);
+                        locks.tone = true;
+                    }
                 } else {
                     tone = new_tone;
                     tone_raw_indices.push(raw_idx);
                     tone_explicitly_removed = false;
                 }
             }
-            Action::Stroke => apply_stroke(&mut cells, key, raw_idx, has_tone, &mut locks),
-            Action::Circumflex => apply_circumflex(&mut cells, key, raw_idx, has_tone, &mut locks),
-            Action::Breve => apply_breve(&mut cells, key, raw_idx, has_tone, &mut locks),
-            Action::Horn => apply_horn(&mut cells, key, raw_idx, has_tone, &mut locks),
+            Action::Stroke => apply_stroke(
+                &mut cells,
+                key,
+                raw_idx,
+                has_tone_context,
+                &mut locks,
+                &mut dead_toggle_indices,
+            ),
+            Action::Circumflex => apply_circumflex(
+                &mut cells,
+                key,
+                raw_idx,
+                has_tone_context,
+                &mut locks,
+                &mut dead_toggle_indices,
+            ),
+            Action::Breve => apply_breve(
+                &mut cells,
+                key,
+                raw_idx,
+                has_tone_context,
+                &mut locks,
+                &mut dead_toggle_indices,
+            ),
+            Action::Horn => apply_horn(
+                &mut cells,
+                key,
+                raw_idx,
+                has_tone_context,
+                &mut locks,
+                &mut dead_toggle_indices,
+            ),
         }
     }
 
@@ -200,6 +240,7 @@ pub(crate) fn parse_raw(raw: &str, method: &dyn InputMethod) -> ParsedSyllable {
         has_cancelled_transform: locks.any(),
         tone_explicitly_removed,
         tone_raw_indices,
+        dead_toggle_indices,
     }
 }
 
@@ -232,6 +273,9 @@ pub(crate) fn backspace_raw(raw: &str, method: &dyn InputMethod) -> String {
     };
 
     let mut drop_indices = removed_cell.raw_indices;
+    drop_indices.extend(removed_cell.diacritic_raw_indices);
+    drop_indices.extend(removed_cell.stroke_raw_indices);
+    drop_indices.extend(parsed.dead_toggle_indices);
     let bare_qu = matches!(parsed.cells.as_slice(), [q, u]
         if q.base == 'q' && u.base == 'u' && !u.has_vietnamese_mark());
     let has_remaining_vowel = !bare_qu && parsed.cells.iter().any(|c| c.vowel().is_some());
@@ -246,12 +290,23 @@ pub(crate) fn backspace_raw(raw: &str, method: &dyn InputMethod) -> String {
         .collect()
 }
 
+fn has_other_vietnamese_mark(
+    cells: &[LetterCell],
+    skip_start: usize,
+    skip_end_inclusive: usize,
+) -> bool {
+    cells.iter().enumerate().any(|(idx, cell)| {
+        !(skip_start..=skip_end_inclusive).contains(&idx) && cell.has_vietnamese_mark()
+    })
+}
+
 fn apply_stroke(
     cells: &mut Vec<LetterCell>,
     key: char,
     raw_idx: usize,
-    has_tone: bool,
+    has_tone_context: bool,
     locks: &mut TransformLocks,
+    dead_toggle_indices: &mut Vec<usize>,
 ) {
     if locks.stroke {
         cells.push(LetterCell::from_char(key, raw_idx));
@@ -264,20 +319,26 @@ fn apply_stroke(
         .unwrap_or(cells.len());
 
     let mut cancelled = false;
-    for cell in cells.iter_mut().take(first_vowel) {
-        if cell.base == 'd' {
+    if let Some(idx) = cells
+        .iter()
+        .take(first_vowel)
+        .position(|cell| cell.base == 'd')
+    {
+        let toggle_cleanly = has_tone_context || has_other_vietnamese_mark(cells, idx, idx);
+        if let Some(cell) = cells.get_mut(idx) {
             if cell.stroked {
                 cell.stroked = false;
-                if has_tone {
-                    cell.raw_indices.push(raw_idx);
+                if toggle_cleanly {
+                    dead_toggle_indices.append(&mut cell.stroke_raw_indices);
+                    dead_toggle_indices.push(raw_idx);
                 } else {
+                    cell.raw_indices.append(&mut cell.stroke_raw_indices);
                     cancelled = true;
                 }
             } else {
                 cell.stroked = true;
-                cell.raw_indices.push(raw_idx);
+                cell.stroke_raw_indices.push(raw_idx);
             }
-            break;
         }
     }
 
@@ -291,8 +352,9 @@ fn apply_circumflex(
     cells: &mut Vec<LetterCell>,
     key: char,
     raw_idx: usize,
-    has_tone: bool,
+    has_tone_context: bool,
     locks: &mut TransformLocks,
+    dead_toggle_indices: &mut Vec<usize>,
 ) {
     if locks.circumflex {
         cells.push(LetterCell::from_char(key, raw_idx));
@@ -304,23 +366,25 @@ fn apply_circumflex(
 
     let mut cancelled = false;
     let mut applied = false;
-    for (idx, cell) in cells.iter_mut().enumerate().rev() {
-        let matches_target = match specific_target {
-            Some(target) => cell.base == target,
-            None => matches!(cell.base, 'a' | 'e' | 'o'),
-        };
-        if matches_target {
+    if let Some(idx) = cells.iter().rposition(|cell| match specific_target {
+        Some(target) => cell.base == target,
+        None => matches!(cell.base, 'a' | 'e' | 'o'),
+    }) {
+        let toggle_cleanly = has_tone_context || has_other_vietnamese_mark(cells, idx, idx);
+        if let Some(cell) = cells.get_mut(idx) {
             if cell.diacritic == Diacritic::Circumflex {
                 cell.diacritic = Diacritic::None;
-                if has_tone {
-                    cell.raw_indices.push(raw_idx);
+                if toggle_cleanly {
+                    dead_toggle_indices.append(&mut cell.diacritic_raw_indices);
+                    dead_toggle_indices.push(raw_idx);
                     applied = true;
                 } else {
+                    cell.raw_indices.append(&mut cell.diacritic_raw_indices);
                     cancelled = true;
                 }
             } else {
                 cell.diacritic = Diacritic::Circumflex;
-                cell.raw_indices.push(raw_idx);
+                cell.diacritic_raw_indices.push(raw_idx);
                 applied = true;
                 if cell.base == 'o'
                     && let Some(previous) = idx.checked_sub(1).and_then(|i| cells.get_mut(i))
@@ -329,9 +393,9 @@ fn apply_circumflex(
                 {
                     previous.diacritic = Diacritic::None;
                     previous.from_standalone_w = false;
+                    dead_toggle_indices.append(&mut previous.diacritic_raw_indices);
                 }
             }
-            break;
         }
     }
 
@@ -347,8 +411,9 @@ fn apply_breve(
     cells: &mut Vec<LetterCell>,
     key: char,
     raw_idx: usize,
-    has_tone: bool,
+    has_tone_context: bool,
     locks: &mut TransformLocks,
+    dead_toggle_indices: &mut Vec<usize>,
 ) {
     if locks.breve {
         cells.push(LetterCell::from_char(key, raw_idx));
@@ -357,22 +422,24 @@ fn apply_breve(
 
     let mut cancelled = false;
     let mut applied = false;
-    for cell in cells.iter_mut().rev() {
-        if cell.base == 'a' {
+    if let Some(idx) = cells.iter().rposition(|cell| cell.base == 'a') {
+        let toggle_cleanly = has_tone_context || has_other_vietnamese_mark(cells, idx, idx);
+        if let Some(cell) = cells.get_mut(idx) {
             if cell.diacritic == Diacritic::Breve {
                 cell.diacritic = Diacritic::None;
-                if has_tone {
-                    cell.raw_indices.push(raw_idx);
+                if toggle_cleanly {
+                    dead_toggle_indices.append(&mut cell.diacritic_raw_indices);
+                    dead_toggle_indices.push(raw_idx);
                     applied = true;
                 } else {
+                    cell.raw_indices.append(&mut cell.diacritic_raw_indices);
                     cancelled = true;
                 }
             } else {
                 cell.diacritic = Diacritic::Breve;
-                cell.raw_indices.push(raw_idx);
+                cell.diacritic_raw_indices.push(raw_idx);
                 applied = true;
             }
-            break;
         }
     }
 
@@ -388,8 +455,9 @@ fn apply_horn(
     cells: &mut Vec<LetterCell>,
     key: char,
     raw_idx: usize,
-    has_tone: bool,
+    has_tone_context: bool,
     locks: &mut TransformLocks,
+    dead_toggle_indices: &mut Vec<usize>,
 ) {
     if locks.horn {
         cells.push(LetterCell::from_char(key, raw_idx));
@@ -419,17 +487,27 @@ fn apply_horn(
                 .is_some_and(|c| c.diacritic == Diacritic::Horn);
 
         if both_horned {
+            let toggle_cleanly = has_tone_context || has_other_vietnamese_mark(cells, idx, idx + 1);
             if let Some(u_cell) = cells.get_mut(idx) {
                 u_cell.diacritic = Diacritic::None;
                 u_cell.from_standalone_w = false;
+                if toggle_cleanly {
+                    dead_toggle_indices.append(&mut u_cell.diacritic_raw_indices);
+                } else {
+                    u_cell.raw_indices.append(&mut u_cell.diacritic_raw_indices);
+                }
             }
             if let Some(o_cell) = cells.get_mut(idx + 1) {
                 o_cell.diacritic = Diacritic::None;
-                if has_tone {
-                    o_cell.raw_indices.push(raw_idx);
+                if toggle_cleanly {
+                    dead_toggle_indices.append(&mut o_cell.diacritic_raw_indices);
+                } else {
+                    o_cell.raw_indices.append(&mut o_cell.diacritic_raw_indices);
                 }
             }
-            if !has_tone {
+            if toggle_cleanly {
+                dead_toggle_indices.push(raw_idx);
+            } else {
                 cells.push(LetterCell::from_char(key, raw_idx));
                 locks.horn = true;
             }
@@ -439,7 +517,7 @@ fn apply_horn(
             }
             if let Some(o_cell) = cells.get_mut(idx + 1) {
                 o_cell.diacritic = Diacritic::Horn;
-                o_cell.raw_indices.push(raw_idx);
+                o_cell.diacritic_raw_indices.push(raw_idx);
             }
         }
         return;
@@ -481,21 +559,23 @@ fn apply_horn(
                     cell.raw_indices.push(raw_idx);
                 }
                 locks.horn = true;
-            } else if has_tone {
+            } else if has_tone_context || has_other_vietnamese_mark(cells, idx, idx) {
                 if let Some(cell) = cells.get_mut(idx) {
                     cell.diacritic = Diacritic::None;
-                    cell.raw_indices.push(raw_idx);
+                    dead_toggle_indices.append(&mut cell.diacritic_raw_indices);
+                    dead_toggle_indices.push(raw_idx);
                 }
             } else {
                 if let Some(cell) = cells.get_mut(idx) {
                     cell.diacritic = Diacritic::None;
+                    cell.raw_indices.append(&mut cell.diacritic_raw_indices);
                 }
                 cells.push(LetterCell::from_char(key, raw_idx));
                 locks.horn = true;
             }
         } else if let Some(cell) = cells.get_mut(idx) {
             cell.diacritic = Diacritic::Horn;
-            cell.raw_indices.push(raw_idx);
+            cell.diacritic_raw_indices.push(raw_idx);
         }
         return;
     }
@@ -509,6 +589,8 @@ fn apply_horn(
             stroked: false,
             from_standalone_w: true,
             raw_indices: vec![raw_idx],
+            diacritic_raw_indices: Vec::new(),
+            stroke_raw_indices: Vec::new(),
         });
     } else {
         cells.push(LetterCell::from_char(key, raw_idx));
